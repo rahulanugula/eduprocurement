@@ -1,0 +1,33 @@
+from pathlib import Path
+from typing import List
+from pydantic_settings import BaseSettings
+
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    APP_NAME: str = "EduProcure"
+    ENVIRONMENT: str = "development"
+    SECRET_KEY: str = "eduprocure-dev-secret-key-change-in-production-2026"
+    ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 720
+    MONGO_URI: str = "mongodb://localhost:27017"
+    MONGO_DB_NAME: str = "eduprocure"
+    DB_MODE: str = "auto"  # 'auto', 'mongo', or 'local'
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    UPLOAD_DIR: str = str(BASE_DIR / "uploads")
+    DATA_DIR: str = str(BASE_DIR / "data" / "db")
+
+    @property
+    def cors_origin_list(self) -> List[str]:
+        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+    class Config:
+        env_file = str(BASE_DIR / ".env")
+        extra = "ignore"
+
+
+settings = Settings()
+Path(settings.UPLOAD_DIR).mkdir(parents=True, exist_ok=True)
+Path(settings.DATA_DIR).mkdir(parents=True, exist_ok=True)
