@@ -26,6 +26,16 @@ async def next_sequence_code(prefix: str, include_year: bool = True, pad: int = 
     return f"{prefix}-{seq:0{pad}d}"
 
 
+def _sanitize_audit_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {k: _sanitize_audit_value(v) for k, v in val.items() if k != "_id"}
+    if isinstance(val, list):
+        return [_sanitize_audit_value(v) for v in val]
+    if val is None or isinstance(val, (str, int, float, bool)):
+        return val
+    return str(val)
+
+
 async def log_audit(
     user: Optional[Dict[str, Any]],
     action: str,
@@ -50,11 +60,11 @@ async def log_audit(
         "module": module,
         "entity_type": entity_type,
         "entity_id": entity_id,
-        "previous_value": previous_value,
-        "new_value": new_value,
+        "previous_value": _sanitize_audit_value(previous_value),
+        "new_value": _sanitize_audit_value(new_value),
         "reason": reason or "",
         "approval_ref": approval_ref or "",
-        "metadata": metadata or {},
+        "metadata": _sanitize_audit_value(metadata or {}),
     }
     await db["audit_logs"].insert_one(entry)
     return audit_id

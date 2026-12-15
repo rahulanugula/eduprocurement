@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     MONGO_URI: str = "mongodb://localhost:27017"
     MONGO_DB_NAME: str = "eduprocure"
     DB_MODE: str = "auto"  # 'auto', 'mongo', or 'local'
+    MONGO_TIMEOUT_MS: int = 10000
+    MONGO_TLS_INSECURE: bool = False
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
     UPLOAD_DIR: str = str(BASE_DIR / "uploads")
     DATA_DIR: str = str(BASE_DIR / "data" / "db")

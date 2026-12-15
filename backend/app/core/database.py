@@ -1,15 +1,19 @@
 import asyncio
 import copy
 import json
+import logging
 import re
 import uuid
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import certifi
 from motor.motor_asyncio import AsyncIOMotorClient
 
 from app.core.config import settings
+
+logger = logging.getLogger("eduprocure.db")
 
 
 def _serialize_value(v: Any) -> Any:
@@ -441,14 +445,48 @@ class DatabaseManager:
     async def connect(self) -> None:
         mode = settings.DB_MODE.lower()
         if mode in ("auto", "mongo"):
+            uri = (settings.MONGO_URI or "").strip()
+            is_srv_or_tls = (
+                uri.startswith("mongodb+srv://")
+                or "mongodb.net" in uri
+                or "tls=true" in uri.lower()
+                or "ssl=true" in uri.lower()
+            )
+            timeout_ms = (
+                settings.MONGO_TIMEOUT_MS
+                if (mode == "mongo" or is_srv_or_tls)
+                else 2000
+            )
+            client_kwargs: Dict[str, Any] = {
+                "serverSelectionTimeoutMS": timeout_ms,
+                "connectTimeoutMS": timeout_ms,
+            }
+            if is_srv_or_tls:
+                client_kwargs["tls"] = True
+                client_kwargs["tlsCAFile"] = certifi.where()
+                if settings.MONGO_TLS_INSECURE:
+                    client_kwargs["tlsAllowInvalidCertificates"] = True
+
             try:
-                client = AsyncIOMotorClient(settings.MONGO_URI, serverSelectionTimeoutMS=1500)
+                client = AsyncIOMotorClient(uri, **client_kwargs)
                 await client.admin.command("ping")
                 self.client = client
                 self.db = client[settings.MONGO_DB_NAME]
                 self.backend_mode = "mongodb"
+                logger.info("Connected to MongoDB (%s)", settings.MONGO_DB_NAME)
                 return
-            except Exception:
+            except Exception as exc:
+                err_text = str(exc)
+                if "TLSV1_ALERT_INTERNAL_ERROR" in err_text or "SSL handshake failed" in err_text:
+                    logger.error(
+                        "MongoDB Atlas TLS handshake failed (%s). "
+                        "If running on Render/cloud, verify that your deployment's outbound IPs (or 0.0.0.0/0) "
+                        "are allowed in MongoDB Atlas -> Network Access, that the cluster is active (not paused), "
+                        "and consider pinning Python 3.12 (via .python-version or PYTHON_VERSION=3.12.8).",
+                        err_text,
+                    )
+                else:
+                    logger.warning("MongoDB connection failed (%s): %s", mode, err_text)
                 if mode == "mongo":
                     raise
         self.db = LocalMongoDatabase(settings.DATA_DIR)
