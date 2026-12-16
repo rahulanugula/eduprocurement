@@ -444,6 +444,15 @@ class DatabaseManager:
 
     async def connect(self) -> None:
         mode = settings.DB_MODE.lower()
+        if mode == "sql":
+            from app.core.sql_database import SQLDatabase
+
+            database = SQLDatabase(settings.DATABASE_URL)
+            await database.initialize()
+            self.db = database
+            self.backend_mode = "sql"
+            logger.info("Connected to SQL database")
+            return
         if mode in ("auto", "mongo"):
             uri = (settings.MONGO_URI or "").strip()
             is_srv_or_tls = (
@@ -495,6 +504,8 @@ class DatabaseManager:
     async def close(self) -> None:
         if self.client is not None:
             self.client.close()
+        if self.db is not None and hasattr(self.db, "close"):
+            await self.db.close()
 
 
 db_manager = DatabaseManager()

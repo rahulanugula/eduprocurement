@@ -14,7 +14,9 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 720
     MONGO_URI: str = "mongodb://localhost:27017"
     MONGO_DB_NAME: str = "eduprocure"
-    DB_MODE: str = "auto"  # 'auto', 'mongo', or 'local'
+    DB_MODE: str = "sql"  # 'sql', 'mongo', or 'local'
+    DATABASE_URL: str = f"sqlite+aiosqlite:///{(BASE_DIR / 'data' / 'eduprocure.sqlite3').as_posix()}"
+    SQL_ECHO: bool = False
     MONGO_TIMEOUT_MS: int = 10000
     MONGO_TLS_INSECURE: bool = False
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"

@@ -15,6 +15,7 @@ dist/
 
 # Local application data and uploaded files
 backend/data/db/
+backend/data/*.sqlite3
 backend/uploads/
 
 # Editor and operating system files
