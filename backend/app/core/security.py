@@ -27,7 +27,7 @@ ALL_ROLES: List[str] = [
 
 ROLE_MODULES: Dict[str, List[str]] = {
     "Requester": [
-        "dashboard", "requirements", "inventory_view", "annual_planning", "assets_view", "notifications"
+        "dashboard", "requirements", "inventory_view", "notifications"
     ],
     "Department Head (HOD)": [
         "dashboard", "requirements", "approvals", "budgets", "inventory_view", "requisitions",

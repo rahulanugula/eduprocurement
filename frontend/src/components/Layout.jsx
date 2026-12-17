@@ -2,12 +2,10 @@ import React, { useEffect, useState } from 'react'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import {
   Activity,
-  Award,
   BarChart3,
   Bell,
   Boxes,
   Building2,
-  CalendarRange,
   CheckCheck,
   CheckSquare,
   ClipboardCheck,
@@ -53,7 +51,7 @@ const NAV_ITEMS = [
 ]
 
 export default function Layout() {
-  const { user, logout, hasModule } = useAuth()
+  const { user, logout, hasModule, hasRole } = useAuth()
   const navigate = useNavigate()
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [notifOpen, setNotifOpen] = useState(false)
@@ -90,7 +88,11 @@ export default function Layout() {
     } catch {}
   }
 
-  const visibleNav = NAV_ITEMS.filter((item) => hasModule(item.mod) || (item.altMod && hasModule(item.altMod)))
+  const isRequester = hasRole('Requester')
+  const visibleNav = NAV_ITEMS.filter((item) => {
+    if (isRequester && (item.to === '/assets' || item.to === '/planning')) return false
+    return hasModule(item.mod) || (item.altMod && hasModule(item.altMod))
+  })
 
   return (
     <div className="min-h-screen flex bg-slate-50">

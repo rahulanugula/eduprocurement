@@ -13,6 +13,7 @@ export default function RequirementsPage() {
   const [reqs, setReqs] = useState([])
   const [items, setItems] = useState([])
   const [stores, setStores] = useState([])
+  const [catalogItemInput, setCatalogItemInput] = useState('')
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [loading, setLoading] = useState(true)
@@ -34,8 +35,6 @@ export default function RequirementsPage() {
     purpose: '',
     required_by_date: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
     priority: 'Normal',
-    estimated_unit_cost: 0,
-    preferred_store_id: 'STR-CENTRAL',
     attachments: [],
     submit_immediately: true,
   })
@@ -84,11 +83,11 @@ export default function RequirementsPage() {
         category: found.category,
         item_type: found.item_type,
         unit_of_measurement: found.unit_of_measurement,
-        estimated_unit_cost: found.unit_cost || 0,
-        preferred_store_id: found.default_store_id || 'STR-CENTRAL',
       }))
+      setCatalogItemInput(`${found.name} (${found.item_code})`)
     } else {
       setForm((f) => ({ ...f, item_id: '' }))
+      setCatalogItemInput('')
     }
   }
 
@@ -112,7 +111,6 @@ export default function RequirementsPage() {
       await api.post('/requirements', {
         ...form,
         quantity: Number(form.quantity),
-        estimated_unit_cost: Number(form.estimated_unit_cost || 0),
       })
       addToast('Requirement raised successfully', 'success')
       setCreateOpen(false)
@@ -363,19 +361,26 @@ export default function RequirementsPage() {
         <form onSubmit={handleCreate} className="space-y-4 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Link Catalog Item (Optional)</label>
-              <select
-                value={form.item_id}
-                onChange={(e) => handleItemSelect(e.target.value)}
+              <label className="block font-semibold text-slate-700 mb-1">Link Catalog Item *</label>
+              <input
+                required
+                list="requirement-catalog-items"
+                value={catalogItemInput}
+                onChange={(e) => {
+                  const value = e.target.value
+                  setCatalogItemInput(value)
+                  const found = items.find((it) => `${it.name} (${it.item_code})` === value)
+                  if (found) handleItemSelect(found.id)
+                  else setForm((f) => ({ ...f, item_id: '' }))
+                }}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2"
-              >
-                <option value="">-- Custom / Unlisted Item --</option>
+                placeholder="Search catalog or type a custom item"
+              />
+              <datalist id="requirement-catalog-items">
                 {items.map((it) => (
-                  <option key={it.id} value={it.id}>
-                    {it.name} ({it.item_code}) — Avail: {it.available_qty} {it.unit_of_measurement}
-                  </option>
+                  <option key={it.id} value={`${it.name} (${it.item_code})`} />
                 ))}
-              </select>
+              </datalist>
             </div>
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Item / Service Name *</label>
@@ -455,29 +460,6 @@ export default function RequirementsPage() {
                 <option value="High">High</option>
                 <option value="Urgent">Urgent</option>
                 <option value="Emergency">Emergency</option>
-              </select>
-            </div>
-            <div>
-              <label className="block font-semibold text-slate-700 mb-1">Est. Unit Cost (INR, Optional)</label>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={form.estimated_unit_cost}
-                onChange={(e) => setForm({ ...form, estimated_unit_cost: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold text-slate-700 mb-1">Preferred Store</label>
-              <select
-                value={form.preferred_store_id}
-                onChange={(e) => setForm({ ...form, preferred_store_id: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2"
-              >
-                {stores.map((s) => (
-                  <option key={s.id} value={s.id}>{s.name}</option>
-                ))}
               </select>
             </div>
           </div>
