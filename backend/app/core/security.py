@@ -30,8 +30,8 @@ ROLE_MODULES: Dict[str, List[str]] = {
         "dashboard", "requirements", "inventory_view", "notifications"
     ],
     "Department Head (HOD)": [
-        "dashboard", "requirements", "approvals", "budgets", "inventory_view", "requisitions",
-        "receiving", "annual_planning", "assets_view", "reports", "notifications"
+        "dashboard", "requirements", "budgets", "inventory_view", "requisitions",
+        "annual_planning", "notifications"
     ],
     "Store Manager": [
         "dashboard", "requirements", "inventory", "receiving", "assets_view", "reports", "notifications"

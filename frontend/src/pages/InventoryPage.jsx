@@ -49,7 +49,7 @@ export default function InventoryPage() {
 
   const canManage = hasRole('Store Manager', 'System Administrator', 'Management/Admin', 'Asset Manager')
   const canApproveAdj = hasRole('Finance Officer', 'Principal', 'Management/Admin', 'System Administrator')
-  const isRequester = hasRole('Requester')
+  const isReadOnlyInventory = !canManage
 
   const loadAll = async () => {
     try {
@@ -156,7 +156,7 @@ export default function InventoryPage() {
         <div>
           <h2 className="text-xl font-bold text-slate-900">Inventory & Multi-Store Management</h2>
           <p className="text-xs text-slate-500">
-            {isRequester
+            {isReadOnlyInventory
               ? 'Browse catalog items and see how much stock is currently available.'
               : 'Transaction-driven stock ledger: Available = On-Hand − Reserved − Quarantine. Replenishment considers Incoming POs & Reserved stock.'}
           </p>
@@ -184,13 +184,13 @@ export default function InventoryPage() {
 
       {/* Tabs */}
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
-        {[
+        {[ 
           ['items', `Item Master (${items.length})`],
           ['ledger', `Stock Ledger (${txns.length})`],
           ['issues', `Internal Issues & Returnables (${issues.length})`],
           ['adjustments', `Adjustments (${adjustments.length})`],
           ['stores', `Store Locations (${stores.length})`],
-        ].map(([k, lbl]) => (
+        ].filter(([k]) => canManage || k === 'items').map(([k, lbl]) => (
           <button
             key={k}
             onClick={() => setTab(k)}
@@ -222,13 +222,13 @@ export default function InventoryPage() {
                 <tr>
                   <th className="px-4 py-3">Item Code & Name</th>
                   <th className="px-4 py-3">Category / Type</th>
-                  {!isRequester && <th className="px-4 py-3 text-right">On Hand</th>}
-                  {!isRequester && <th className="px-4 py-3 text-right">Reserved</th>}
-                  {!isRequester && <th className="px-4 py-3 text-right">Quarantine</th>}
+                  {!isReadOnlyInventory && <th className="px-4 py-3 text-right">On Hand</th>}
+                  {!isReadOnlyInventory && <th className="px-4 py-3 text-right">Reserved</th>}
+                  {!isReadOnlyInventory && <th className="px-4 py-3 text-right">Quarantine</th>}
                   <th className="px-4 py-3 text-right">Available</th>
-                  {!isRequester && <th className="px-4 py-3 text-right">Open PO + PR</th>}
-                  {!isRequester && <th className="px-4 py-3 text-right">Inv Position</th>}
-                  {!isRequester && <th className="px-4 py-3 text-right">Valuation</th>}
+                  {!isReadOnlyInventory && <th className="px-4 py-3 text-right">Open PO + PR</th>}
+                  {!isReadOnlyInventory && <th className="px-4 py-3 text-right">Inv Position</th>}
+                  {!isReadOnlyInventory && <th className="px-4 py-3 text-right">Valuation</th>}
                   {canManage && <th className="px-4 py-3 text-right">Actions</th>}
                 </tr>
               </thead>
@@ -245,12 +245,12 @@ export default function InventoryPage() {
                       )}
                     </td>
                     <td className="px-4 py-3">{it.category}<div className="text-[11px] text-slate-400">{it.item_type} • {it.unit_of_measurement}</div></td>
-                    {!isRequester && <td className="px-4 py-3 text-right font-medium">{it.on_hand_qty}</td>}
-                    {!isRequester && <td className="px-4 py-3 text-right text-amber-700">{it.reserved_qty}</td>}
-                    {!isRequester && <td className="px-4 py-3 text-right text-rose-600">{it.quarantine_qty}</td>}
+                    {!isReadOnlyInventory && <td className="px-4 py-3 text-right font-medium">{it.on_hand_qty}</td>}
+                    {!isReadOnlyInventory && <td className="px-4 py-3 text-right text-amber-700">{it.reserved_qty}</td>}
+                    {!isReadOnlyInventory && <td className="px-4 py-3 text-right text-rose-600">{it.quarantine_qty}</td>}
                     <td className="px-4 py-3 text-right font-bold text-emerald-700">{it.available_qty}</td>
-                    {!isRequester && <td className="px-4 py-3 text-right text-slate-600">PO: {it.incoming_po_qty} | PR: {it.open_pr_qty}</td>}
-                    {!isRequester && (
+                    {!isReadOnlyInventory && <td className="px-4 py-3 text-right text-slate-600">PO: {it.incoming_po_qty} | PR: {it.open_pr_qty}</td>}
+                    {!isReadOnlyInventory && (
                       <td className="px-4 py-3 text-right font-semibold">
                         {it.inventory_position}
                         {it.recommended_reorder_qty > 0 && (
@@ -258,7 +258,7 @@ export default function InventoryPage() {
                         )}
                       </td>
                     )}
-                    {!isRequester && <td className="px-4 py-3 text-right font-semibold">{formatCurrency(it.total_valuation)}</td>}
+                    {!isReadOnlyInventory && <td className="px-4 py-3 text-right font-semibold">{formatCurrency(it.total_valuation)}</td>}
                     {canManage && (
                       <td className="px-4 py-3 text-right">
                         <button
