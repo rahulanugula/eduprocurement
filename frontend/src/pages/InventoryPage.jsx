@@ -6,6 +6,21 @@ import { useToast } from '../components/ToastProvider'
 import Modal from '../components/Modal'
 import StatusBadge from '../components/StatusBadge'
 
+const UOM_FULL_NAMES = {
+  Nos: 'Number of Items',
+  No: 'Number of Items',
+  Ream: 'Reams',
+  Set: 'Set',
+  Sets: 'Sets',
+  Pcs: 'Pieces',
+  Pc: 'Piece',
+  Kg: 'Kilograms',
+  L: 'Litres',
+  Ml: 'Millilitres',
+}
+
+const fullUomName = (unit) => UOM_FULL_NAMES[unit] || unit || '—'
+
 export default function InventoryPage() {
   const { hasRole } = useAuth()
   const { addToast } = useToast()
@@ -23,7 +38,7 @@ export default function InventoryPage() {
   const [txnModal, setTxnModal] = useState(null) // 'in', 'out', 'transfer', 'return', 'adjust'
   const [itemForm, setItemForm] = useState({
     name: '', category: 'Stationery & Classroom', item_type: 'Consumable',
-    unit_of_measurement: 'Nos', reorder_level: 10, min_stock: 5, max_stock: 100,
+    unit_of_measurement: 'Number of Items', reorder_level: 10, min_stock: 5, max_stock: 100,
     suggested_reorder_qty: 25, unit_cost: 0, default_store_id: 'STR-CENTRAL',
   })
   const [moveForm, setMoveForm] = useState({
@@ -133,6 +148,7 @@ export default function InventoryPage() {
     }
     return true
   })
+  const selectedMoveItem = items.find((item) => item.id === moveForm.item_id)
 
   return (
     <div className="space-y-5">
@@ -410,7 +426,7 @@ export default function InventoryPage() {
                 <option value="Consumable">Consumable</option><option value="Returnable">Returnable</option><option value="Capital Asset">Capital Asset</option>
               </select>
             </div>
-            <div><label className="block font-semibold mb-1">UOM *</label><input required value={itemForm.unit_of_measurement} onChange={(e) => setItemForm({ ...itemForm, unit_of_measurement: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" /></div>
+            <div><label className="block font-semibold mb-1">Unit of Measurement *</label><input required value={itemForm.unit_of_measurement} onChange={(e) => setItemForm({ ...itemForm, unit_of_measurement: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" placeholder="e.g., Number of Items, Reams, Kilograms" /></div>
             <div><label className="block font-semibold mb-1">Reorder Level</label><input type="number" value={itemForm.reorder_level} onChange={(e) => setItemForm({ ...itemForm, reorder_level: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" /></div>
             <div><label className="block font-semibold mb-1">Unit Cost (INR)</label><input type="number" value={itemForm.unit_cost} onChange={(e) => setItemForm({ ...itemForm, unit_cost: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" /></div>
           </div>
@@ -441,7 +457,10 @@ export default function InventoryPage() {
           {txnModal === 'adjust' ? (
             <div><label className="block font-semibold mb-1">Actual Counted Physical Qty *</label><input type="number" step="0.01" required value={moveForm.physical_qty} onChange={(e) => setMoveForm({ ...moveForm, physical_qty: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" /></div>
           ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div><label className="block font-semibold mb-1">Quantity *</label><input type="number" min="0.01" step="0.01" required value={moveForm.quantity} onChange={(e) => setMoveForm({ ...moveForm, quantity: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" /></div>
+            <div><label className="block font-semibold mb-1">Unit of Measurement</label><input readOnly value={fullUomName(selectedMoveItem?.unit_of_measurement)} className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-slate-600" /></div>
+          </div>
           )}
           {txnModal === 'return' && (
             <div className="grid grid-cols-2 gap-3">
