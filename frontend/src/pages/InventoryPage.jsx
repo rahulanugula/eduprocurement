@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { AlertTriangle, ArrowLeftRight, CheckCircle2, ClipboardCheck, Plus, RotateCcw, Search } from 'lucide-react'
+import { AlertTriangle, ArrowLeftRight, CheckCircle2, ClipboardCheck, Eye, Plus, RotateCcw, Search } from 'lucide-react'
 import api, { extractError, formatCurrency } from '../api/client'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from '../components/ToastProvider'
@@ -19,6 +19,7 @@ export default function InventoryPage() {
   const [lowOnly, setLowOnly] = useState(false)
 
   const [itemModal, setItemModal] = useState(false)
+  const [viewItem, setViewItem] = useState(null)
   const [txnModal, setTxnModal] = useState(null) // 'in', 'out', 'transfer', 'return', 'adjust'
   const [itemForm, setItemForm] = useState({
     name: '', category: 'Stationery & Classroom', item_type: 'Consumable',
@@ -212,6 +213,7 @@ export default function InventoryPage() {
                   {!isRequester && <th className="px-4 py-3 text-right">Open PO + PR</th>}
                   {!isRequester && <th className="px-4 py-3 text-right">Inv Position</th>}
                   {!isRequester && <th className="px-4 py-3 text-right">Valuation</th>}
+                  {canManage && <th className="px-4 py-3 text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -241,6 +243,18 @@ export default function InventoryPage() {
                       </td>
                     )}
                     {!isRequester && <td className="px-4 py-3 text-right font-semibold">{formatCurrency(it.total_valuation)}</td>}
+                    {canManage && (
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setViewItem(it)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-brand-700 hover:bg-brand-50"
+                          aria-label={`View ${it.name} details`}
+                        >
+                          <Eye className="h-3.5 w-3.5" /> View
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -368,6 +382,22 @@ export default function InventoryPage() {
           ))}
         </div>
       )}
+
+      {/* New Item Modal */}
+      <Modal open={!!viewItem} onClose={() => setViewItem(null)} title={viewItem ? `${viewItem.item_code} — ${viewItem.name}` : 'Item Details'}>
+        {viewItem && (
+          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            {Object.entries(viewItem).filter(([key]) => key !== '_id').map(([key, value]) => (
+              <div key={key} className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2">
+                <dt className="font-semibold text-slate-500">{key.replaceAll('_', ' ')}</dt>
+                <dd className="mt-1 text-slate-900 break-words">
+                  {value == null || value === '' ? '—' : typeof value === 'object' ? JSON.stringify(value) : /cost|valuation/i.test(key) ? formatCurrency(value) : String(value)}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
+      </Modal>
 
       {/* New Item Modal */}
       <Modal open={itemModal} onClose={() => setItemModal(false)} title="Register Item in Master Catalog">

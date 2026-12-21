@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Download, RefreshCw, Search } from 'lucide-react'
+import { Download, Eye, RefreshCw, Search } from 'lucide-react'
 import api, { extractError, formatCurrency } from '../api/client'
 import { useToast } from '../components/ToastProvider'
+import Modal from '../components/Modal'
 import StatusBadge from '../components/StatusBadge'
 
 const MODULES = {
@@ -42,7 +43,7 @@ function displayValue(value) {
   return String(value)
 }
 
-function DataSection({ title, rows, loading, query }) {
+function DataSection({ title, rows, loading, query, onView }) {
   const filtered = rows.filter((row) => JSON.stringify(row).toLowerCase().includes(query.toLowerCase()))
   const columns = [...new Set(filtered.flatMap((row) => Object.keys(row || {})))].filter((key) => !['_id', 'hashed_password', 'read_by', 'timeline'].includes(key)).slice(0, 7)
   return (
@@ -51,7 +52,7 @@ function DataSection({ title, rows, loading, query }) {
         <h3 className="font-semibold text-sm text-slate-800">{title}</h3><span className="text-xs text-slate-500">{filtered.length} records</span>
       </div>
       {loading ? <div className="p-6 text-sm text-slate-400">Loading records…</div> : filtered.length === 0 ? <div className="p-6 text-sm text-slate-500">No matching records.</div> : (
-        <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead className="bg-slate-50 text-slate-600"><tr>{columns.map((col) => <th key={col} className="px-4 py-3 font-semibold whitespace-nowrap">{col.replaceAll('_', ' ')}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{filtered.map((row, i) => <tr key={row.id || row.code || i} className="hover:bg-slate-50">{columns.map((col) => <td key={col} className="px-4 py-3 max-w-64 truncate" title={displayValue(row[col])}>{col === 'status' ? <StatusBadge status={row[col]} /> : displayValue(row[col])}</td>)}</tr>)}</tbody></table></div>
+        <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead className="bg-slate-50 text-slate-600"><tr>{columns.map((col) => <th key={col} className="px-4 py-3 font-semibold whitespace-nowrap">{col.replaceAll('_', ' ')}</th>)}{onView && <th className="px-4 py-3 text-right font-semibold">Actions</th>}</tr></thead><tbody className="divide-y divide-slate-100">{filtered.map((row, i) => <tr key={row.id || row.code || i} className="hover:bg-slate-50">{columns.map((col) => <td key={col} className="px-4 py-3 max-w-64 truncate" title={displayValue(row[col])}>{col === 'status' ? <StatusBadge status={row[col]} /> : displayValue(row[col])}</td>)}{onView && <td className="px-4 py-3 text-right"><button type="button" onClick={() => onView(row)} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-brand-700 hover:bg-brand-50"><Eye className="h-3.5 w-3.5" /> View</button></td>}</tr>)}</tbody></table></div>
       )}
     </section>
   )
@@ -63,6 +64,7 @@ export default function ModulePage({ moduleKey }) {
   const [sections, setSections] = useState([])
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
+  const [viewRecord, setViewRecord] = useState(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -92,7 +94,19 @@ export default function ModulePage({ moduleKey }) {
   return <div className="space-y-5">
     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3"><div><h2 className="text-xl font-bold text-slate-900">{config.title}</h2><p className="text-xs text-slate-500 mt-1">Live workspace records and exports.</p></div><div className="flex gap-2"><button onClick={load} className="rounded-xl border bg-white px-3 py-2 text-xs font-semibold inline-flex items-center gap-2"><RefreshCw className="h-4 w-4"/>Refresh</button><button onClick={exportCsv} className="rounded-xl bg-brand-600 px-3 py-2 text-xs font-semibold text-white inline-flex items-center gap-2"><Download className="h-4 w-4"/>Export CSV</button></div></div>
     <label className="flex items-center gap-2 rounded-xl border bg-white px-3 py-2.5 max-w-md"><Search className="h-4 w-4 text-slate-400"/><input aria-label="Search records" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search this workspace" className="w-full text-sm outline-none"/></label>
-    {sections.map((section) => <React.Fragment key={section.title}>{section.error ? <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{section.title} could not load: {section.error}</div> : <DataSection title={section.title} rows={section.rows} loading={loading} query={query}/>}</React.Fragment>)}
+    {sections.map((section) => <React.Fragment key={section.title}>{section.error ? <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{section.title} could not load: {section.error}</div> : <DataSection title={section.title} rows={section.rows} loading={loading} query={query} onView={['receiving', 'assets'].includes(moduleKey) ? (row) => setViewRecord({ title: section.title, row }) : undefined}/>}</React.Fragment>)}
+    <Modal open={!!viewRecord} onClose={() => setViewRecord(null)} title={viewRecord ? `${viewRecord.title} Details` : 'Details'}>
+      {viewRecord && (
+        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          {Object.entries(viewRecord.row).filter(([key]) => !['_id', 'hashed_password'].includes(key)).map(([key, value]) => (
+            <div key={key} className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2">
+              <dt className="font-semibold text-slate-500">{key.replaceAll('_', ' ')}</dt>
+              <dd className="mt-1 text-slate-900 break-words">{displayValue(value)}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </Modal>
   </div>
 }
 
