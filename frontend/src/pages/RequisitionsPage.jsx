@@ -12,7 +12,6 @@ export default function RequisitionsPage() {
   const { addToast } = useToast()
   const [prs, setPrs] = useState([])
   const [eligibleReqs, setEligibleReqs] = useState([])
-  const [budgets, setBudgets] = useState([])
   const [depts, setDepts] = useState([])
   const [createOpen, setCreateOpen] = useState(false)
   const [reviewModal, setReviewModal] = useState(null)
@@ -20,7 +19,7 @@ export default function RequisitionsPage() {
 
   const [selectedReqIds, setSelectedReqIds] = useState([])
   const [form, setForm] = useState({
-    department_id: 'DEP-SCI', budget_id: '', procurement_category: 'Lab Equipment',
+    department_id: 'DEP-SCI', procurement_category: 'Lab Equipment',
     justification: '', required_delivery_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
     is_emergency: false, is_single_source: false, single_source_justification: '', is_planned: false,
     items: [],
@@ -32,15 +31,13 @@ export default function RequisitionsPage() {
 
   const loadAll = async () => {
     try {
-      const [pRes, rRes, bRes, dRes] = await Promise.all([
+      const [pRes, rRes, dRes] = await Promise.all([
         api.get('/requisitions'),
         api.get('/requirements?for_procurement_only=true'),
-        api.get('/budgets'),
         api.get('/admin/departments'),
       ])
       setPrs(pRes.data || [])
       setEligibleReqs((rRes.data || []).filter((r) => (r.outstanding_qty - (r.pr_linked_qty || 0)) > 0))
-      setBudgets(bRes.data || [])
       setDepts(dRes.data || [])
     } catch (err) {
       addToast(extractError(err), 'error')
@@ -77,7 +74,6 @@ export default function RequisitionsPage() {
       ...f,
       department_id: first?.department_id || f.department_id,
       procurement_category: first?.category || f.procurement_category,
-      budget_id: budgets.find((b) => b.department_id === (first?.department_id || f.department_id))?.id || budgets[0]?.id || '',
       items: nextItems,
     }))
   }
@@ -131,7 +127,7 @@ export default function RequisitionsPage() {
         {canCreate && (
           <button
             onClick={() => {
-              setForm((f) => ({ ...f, budget_id: budgets[0]?.id || '', items: [] }))
+              setForm((f) => ({ ...f, items: [] }))
               setCreateOpen(true)
             }}
             className="rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold px-4 py-2.5 inline-flex items-center gap-1.5"
@@ -219,10 +215,8 @@ export default function RequisitionsPage() {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div><label className="block font-semibold mb-1">Budget Head *</label>
-              <select required value={form.budget_id} onChange={(e) => setForm({ ...form, budget_id: e.target.value })} className="w-full rounded-xl border px-3 py-2">
-                {budgets.map((b) => <option key={b.id} value={b.id}>{b.budget_head_name} (Avail: {formatCurrency(b.available_budget)})</option>)}
-              </select>
+            <div className="rounded-xl border border-blue-100 bg-blue-50 px-3 py-2 text-blue-800 sm:col-span-1">
+              Budget head is assigned automatically from the PR department and category.
             </div>
             <div><label className="block font-semibold mb-1">Required Delivery Date *</label>
               <input type="date" required value={form.required_delivery_date} onChange={(e) => setForm({ ...form, required_delivery_date: e.target.value })} className="w-full rounded-xl border px-3 py-2" />

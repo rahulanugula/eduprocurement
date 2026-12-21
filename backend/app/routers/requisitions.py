@@ -28,7 +28,7 @@ class PRCreate(BaseModel):
     pr_type: str = "From Requirement"  # From Requirement, Stock Replenishment, Annual Plan Consolidation
     department_id: str
     department_name: str
-    budget_id: str
+    budget_id: Optional[str] = None
     procurement_category: str
     justification: str
     required_delivery_date: str
@@ -194,9 +194,22 @@ async def create_requisition(
         raise HTTPException(status_code=400, detail="Purchase Requisition must include at least one line item")
 
     db = get_db()
-    budget = await db["budgets"].find_one({"id": payload.budget_id})
+    budget = await db["budgets"].find_one({"id": payload.budget_id}) if payload.budget_id else None
     if not budget:
-        raise HTTPException(status_code=404, detail="Selected budget head not found")
+        matching_budgets = await db["budgets"].find({
+            "department_id": payload.department_id,
+            "category": payload.procurement_category,
+        }).sort("fiscal_year", -1).to_list(1)
+        if not matching_budgets:
+            matching_budgets = await db["budgets"].find({
+                "department_id": payload.department_id,
+            }).sort("fiscal_year", -1).to_list(1)
+        budget = matching_budgets[0] if matching_budgets else None
+    if not budget:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No budget is configured for department {payload.department_name}. Add a department budget before creating a PR.",
+        )
     _recompute_budget(budget)
 
     req_ids_linked: List[str] = []
@@ -267,7 +280,7 @@ async def create_requisition(
         "requirement_ids": list(dict.fromkeys(req_ids_linked)),
         "department_id": payload.department_id,
         "department_name": payload.department_name,
-        "budget_id": payload.budget_id,
+        "budget_id": budget["id"],
         "budget_head_name": budget["budget_head_name"],
         "budget_available_at_creation": budget["available_budget"],
         "budget_status": budget_status,
