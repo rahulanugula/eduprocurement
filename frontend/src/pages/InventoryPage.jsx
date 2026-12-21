@@ -184,7 +184,7 @@ export default function InventoryPage() {
 
       {/* Tabs */}
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
-        {[ 
+        {[
           ['items', `Item Master (${items.length})`],
           ['ledger', `Stock Ledger (${txns.length})`],
           ['issues', `Internal Issues & Returnables (${issues.length})`],
