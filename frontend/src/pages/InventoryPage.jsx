@@ -150,8 +150,8 @@ export default function InventoryPage() {
             <button onClick={() => setItemModal(true)} className="rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold px-3.5 py-2 inline-flex items-center gap-1.5">
               <Plus className="h-4 w-4" /> New Item
             </button>
-            <button onClick={() => { setMoveForm({ ...moveForm, item_id: items[0]?.id || '', reference_type: 'Opening' }); setTxnModal('in') }} className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-3.5 py-2">
-              + Stock In
+            <button onClick={() => { setMoveForm({ ...moveForm, item_id: items[0]?.id || '', reference_type: 'Opening' }); setTxnModal('in') }} title="Add stock quantity for an existing item" className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-3.5 py-2">
+              + Add Item
             </button>
             <button onClick={() => { setMoveForm({ ...moveForm, item_id: items[0]?.id || '' }); setTxnModal('transfer') }} className="rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold px-3 py-2 inline-flex items-center gap-1">
               <ArrowLeftRight className="h-3.5 w-3.5" /> Transfer
