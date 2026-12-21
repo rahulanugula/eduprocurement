@@ -34,7 +34,7 @@ import { useAuth } from '../context/AuthContext'
 const COLORS = ['#1d49f5', '#059669', '#d97706', '#7c3aed', '#dc2626', '#0891b2']
 
 export default function DashboardPage() {
-  const { user } = useAuth()
+  const { user, hasRole } = useAuth()
   const navigate = useNavigate()
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -88,12 +88,14 @@ export default function DashboardPage() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => navigate('/requirements')}
-            className="rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold px-4 py-2.5 shadow-sm transition"
-          >
-            + Raise Requirement
-          </button>
+          {!hasRole('Store Manager') && (
+            <button
+              onClick={() => navigate('/requirements')}
+              className="rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold px-4 py-2.5 shadow-sm transition"
+            >
+              + Raise Requirement
+            </button>
+          )}
           <button
             onClick={() => navigate('/reports')}
             className="rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold px-4 py-2.5 transition"

@@ -194,6 +194,7 @@ export default function RequirementsPage() {
 
   const canReview = hasRole('Department Head (HOD)', 'Principal', 'Management/Admin', 'System Administrator')
   const canStockCheck = hasRole('Store Manager', 'System Administrator', 'Management/Admin')
+  const canRaiseRequirement = !hasRole('Store Manager')
 
   const filtered = reqs.filter((r) => {
     if (statusFilter && r.status !== statusFilter) return false
@@ -218,12 +219,14 @@ export default function RequirementsPage() {
             Every approved requirement undergoes mandatory Store Stock Check before any Purchase Requisition is allowed.
           </p>
         </div>
-        <button
-          onClick={() => setCreateOpen(true)}
-          className="inline-flex items-center gap-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold px-4 py-2.5 shadow-sm transition"
-        >
-          <Plus className="h-4 w-4" /> Raise Requirement
-        </button>
+        {canRaiseRequirement && (
+          <button
+            onClick={() => setCreateOpen(true)}
+            className="inline-flex items-center gap-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold px-4 py-2.5 shadow-sm transition"
+          >
+            <Plus className="h-4 w-4" /> Raise Requirement
+          </button>
+        )}
       </div>
 
       {/* Filters */}
