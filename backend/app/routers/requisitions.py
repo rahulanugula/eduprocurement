@@ -13,6 +13,7 @@ router = APIRouter(prefix="/api/requisitions", tags=["Purchase Requisitions"])
 
 class PRLineInput(BaseModel):
     requirement_id: Optional[str] = None
+    pr_type: Optional[str] = None
     item_id: Optional[str] = ""
     item_name: str
     category: str
@@ -233,6 +234,7 @@ async def create_requisition(
         total_val = round(total_val + line_total, 2)
         line_docs.append({
             "requirement_id": line.requirement_id or "",
+            "pr_type": line.pr_type or payload.pr_type,
             "item_id": line.item_id or "",
             "item_name": line.item_name,
             "category": line.category,
@@ -245,8 +247,11 @@ async def create_requisition(
             "po_ordered_qty": 0.0,
         })
 
+    line_pr_types = {line["pr_type"] for line in line_docs}
+    effective_pr_type = next(iter(line_pr_types)) if len(line_pr_types) == 1 else "Mixed"
+    routing_pr_type = effective_pr_type if effective_pr_type != "Mixed" else "From Requirement"
     routing = await _determine_procurement_route(
-        total_val, line_docs, payload.is_emergency, payload.is_single_source, payload.is_planned, payload.pr_type
+        total_val, line_docs, payload.is_emergency, payload.is_single_source, payload.is_planned, routing_pr_type
     )
     splitting = await _detect_purchase_splitting(db, payload.department_id, payload.procurement_category, total_val)
 
@@ -258,7 +263,7 @@ async def create_requisition(
     doc = {
         "id": pr_id,
         "pr_number": pr_id,
-        "pr_type": payload.pr_type,
+        "pr_type": effective_pr_type,
         "requirement_ids": list(dict.fromkeys(req_ids_linked)),
         "department_id": payload.department_id,
         "department_name": payload.department_name,

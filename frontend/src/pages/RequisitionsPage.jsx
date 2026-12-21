@@ -20,7 +20,7 @@ export default function RequisitionsPage() {
 
   const [selectedReqIds, setSelectedReqIds] = useState([])
   const [form, setForm] = useState({
-    pr_type: 'From Requirement', department_id: 'DEP-SCI', budget_id: '', procurement_category: 'Lab Equipment',
+    department_id: 'DEP-SCI', budget_id: '', procurement_category: 'Lab Equipment',
     justification: '', required_delivery_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
     is_emergency: false, is_single_source: false, single_source_justification: '', is_planned: false,
     items: [],
@@ -66,6 +66,7 @@ export default function RequisitionsPage() {
         category: r.category,
         item_type: r.item_type,
         description: r.description,
+        pr_type: 'From Requirement',
         quantity: rem,
         unit_of_measurement: r.unit_of_measurement,
         estimated_unit_price: r.estimated_unit_cost || 500,
@@ -85,11 +86,14 @@ export default function RequisitionsPage() {
     e.preventDefault()
     try {
       const dept = depts.find((d) => d.id === form.department_id)
+      const lineTypes = [...new Set(form.items.map((line) => line.pr_type || 'From Requirement'))]
       await api.post('/requisitions', {
         ...form,
+        pr_type: lineTypes.length === 1 ? lineTypes[0] : 'Mixed',
         department_name: dept?.name || 'General Administration',
         items: form.items.map((ln) => ({
           ...ln,
+          pr_type: ln.pr_type || 'From Requirement',
           quantity: Number(ln.quantity),
           estimated_unit_price: Number(ln.estimated_unit_price),
         })),
@@ -214,14 +218,7 @@ export default function RequisitionsPage() {
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div><label className="block font-semibold mb-1">PR Type</label>
-              <select value={form.pr_type} onChange={(e) => setForm({ ...form, pr_type: e.target.value })} className="w-full rounded-xl border px-3 py-2">
-                <option value="From Requirement">From Requirement</option>
-                <option value="Stock Replenishment">Stock Replenishment</option>
-                <option value="Annual Plan Consolidation">Annual Plan Consolidation</option>
-              </select>
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div><label className="block font-semibold mb-1">Budget Head *</label>
               <select required value={form.budget_id} onChange={(e) => setForm({ ...form, budget_id: e.target.value })} className="w-full rounded-xl border px-3 py-2">
                 {budgets.map((b) => <option key={b.id} value={b.id}>{b.budget_head_name} (Avail: {formatCurrency(b.available_budget)})</option>)}
@@ -238,7 +235,7 @@ export default function RequisitionsPage() {
               <label className="font-semibold text-slate-700">2. PR Line Items</label>
               <button
                 type="button"
-                onClick={() => setForm((f) => ({ ...f, items: [...f.items, { requirement_id: '', item_id: '', item_name: '', category: f.procurement_category, item_type: 'Consumable', description: '', quantity: 1, unit_of_measurement: 'Nos', estimated_unit_price: 500 }] }))}
+                onClick={() => setForm((f) => ({ ...f, items: [...f.items, { requirement_id: '', item_id: '', item_name: '', category: f.procurement_category, item_type: 'Consumable', description: '', pr_type: 'Stock Replenishment', quantity: 1, unit_of_measurement: 'Nos', estimated_unit_price: 500 }] }))}
                 className="text-brand-600 font-semibold hover:underline"
               >
                 + Add Replenishment Line
@@ -246,11 +243,16 @@ export default function RequisitionsPage() {
             </div>
             <div className="space-y-2">
               {form.items.map((ln, idx) => (
-                <div key={idx} className="grid grid-cols-12 gap-2 items-center bg-slate-50 p-2 rounded-xl border">
-                  <input required placeholder="Item name" value={ln.item_name} onChange={(e) => { const arr = [...form.items]; arr[idx].item_name = e.target.value; setForm({ ...form, items: arr }) }} className="col-span-5 rounded-lg border px-2 py-1.5 bg-white" />
-                  <input type="number" min="0.01" step="0.01" required placeholder="Qty" value={ln.quantity} onChange={(e) => { const arr = [...form.items]; arr[idx].quantity = e.target.value; setForm({ ...form, items: arr }) }} className="col-span-2 rounded-lg border px-2 py-1.5 bg-white" />
-                  <input type="number" min="0" step="0.01" required placeholder="Est Price" value={ln.estimated_unit_price} onChange={(e) => { const arr = [...form.items]; arr[idx].estimated_unit_price = e.target.value; setForm({ ...form, items: arr }) }} className="col-span-3 rounded-lg border px-2 py-1.5 bg-white" />
-                  <span className="col-span-2 text-right font-semibold">{formatCurrency(ln.quantity * ln.estimated_unit_price)}</span>
+                <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-slate-50 p-2 rounded-xl border">
+                  <input required placeholder="Item name" value={ln.item_name} onChange={(e) => { const arr = [...form.items]; arr[idx].item_name = e.target.value; setForm({ ...form, items: arr }) }} className="sm:col-span-4 rounded-lg border px-2 py-1.5 bg-white" />
+                  <select aria-label={`PR Type for ${ln.item_name || `line ${idx + 1}`}`} value={ln.pr_type || 'From Requirement'} onChange={(e) => { const arr = [...form.items]; arr[idx].pr_type = e.target.value; setForm({ ...form, items: arr }) }} className="sm:col-span-3 rounded-lg border px-2 py-1.5 bg-white">
+                    <option value="From Requirement">From Requirement</option>
+                    <option value="Stock Replenishment">Stock Replenishment</option>
+                    <option value="Annual Plan Consolidation">Annual Plan Consolidation</option>
+                  </select>
+                  <input type="number" min="0.01" step="0.01" required placeholder="Qty" value={ln.quantity} onChange={(e) => { const arr = [...form.items]; arr[idx].quantity = e.target.value; setForm({ ...form, items: arr }) }} className="sm:col-span-2 rounded-lg border px-2 py-1.5 bg-white" />
+                  <input type="number" min="0" step="0.01" required placeholder="Est Price" value={ln.estimated_unit_price} onChange={(e) => { const arr = [...form.items]; arr[idx].estimated_unit_price = e.target.value; setForm({ ...form, items: arr }) }} className="sm:col-span-2 rounded-lg border px-2 py-1.5 bg-white" />
+                  <span className="sm:col-span-1 text-right font-semibold">{formatCurrency(ln.quantity * ln.estimated_unit_price)}</span>
                 </div>
               ))}
             </div>
