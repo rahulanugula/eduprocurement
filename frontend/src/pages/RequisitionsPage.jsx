@@ -21,7 +21,7 @@ export default function RequisitionsPage() {
   const [form, setForm] = useState({
     department_id: 'DEP-SCI', procurement_category: 'Lab Equipment',
     justification: '', required_delivery_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
-    is_emergency: false, is_single_source: false, single_source_justification: '', is_planned: false,
+    is_single_source: false, single_source_justification: '', is_planned: false,
     items: [],
   })
   const [reviewForm, setReviewForm] = useState({ decision: 'Approve', reason: '', override_splitting_warning: false })
@@ -64,6 +64,7 @@ export default function RequisitionsPage() {
         item_type: r.item_type,
         description: r.description,
         pr_type: 'From Requirement',
+        is_emergency: false,
         quantity: rem,
         unit_of_measurement: r.unit_of_measurement,
         estimated_unit_price: r.estimated_unit_cost || 500,
@@ -85,11 +86,13 @@ export default function RequisitionsPage() {
       const lineTypes = [...new Set(form.items.map((line) => line.pr_type || 'From Requirement'))]
       await api.post('/requisitions', {
         ...form,
+        is_emergency: form.items.some((line) => line.is_emergency),
         pr_type: lineTypes.length === 1 ? lineTypes[0] : 'Mixed',
         department_name: dept?.name || 'General Administration',
         items: form.items.map((ln) => ({
           ...ln,
           pr_type: ln.pr_type || 'From Requirement',
+          is_emergency: Boolean(ln.is_emergency),
           quantity: Number(ln.quantity),
           estimated_unit_price: Number(ln.estimated_unit_price),
         })),
@@ -229,7 +232,7 @@ export default function RequisitionsPage() {
               <label className="font-semibold text-slate-700">2. PR Line Items</label>
               <button
                 type="button"
-                onClick={() => setForm((f) => ({ ...f, items: [...f.items, { requirement_id: '', item_id: '', item_name: '', category: f.procurement_category, item_type: 'Consumable', description: '', pr_type: 'Stock Replenishment', quantity: 1, unit_of_measurement: 'Nos', estimated_unit_price: 500 }] }))}
+                onClick={() => setForm((f) => ({ ...f, items: [...f.items, { requirement_id: '', item_id: '', item_name: '', category: f.procurement_category, item_type: 'Consumable', description: '', pr_type: 'Stock Replenishment', is_emergency: false, quantity: 1, unit_of_measurement: 'Nos', estimated_unit_price: 500 }] }))}
                 className="text-brand-600 font-semibold hover:underline"
               >
                 + Add Replenishment Line
@@ -247,13 +250,17 @@ export default function RequisitionsPage() {
                   <input type="number" min="0.01" step="0.01" required placeholder="Qty" value={ln.quantity} onChange={(e) => { const arr = [...form.items]; arr[idx].quantity = e.target.value; setForm({ ...form, items: arr }) }} className="sm:col-span-2 rounded-lg border px-2 py-1.5 bg-white" />
                   <input type="number" min="0" step="0.01" required placeholder="Est Price" value={ln.estimated_unit_price} onChange={(e) => { const arr = [...form.items]; arr[idx].estimated_unit_price = e.target.value; setForm({ ...form, items: arr }) }} className="sm:col-span-2 rounded-lg border px-2 py-1.5 bg-white" />
                   <span className="sm:col-span-1 text-right font-semibold">{formatCurrency(ln.quantity * ln.estimated_unit_price)}</span>
+                  <label className="sm:col-span-12 flex items-center gap-2 px-1 text-amber-800">
+                    <input type="checkbox" checked={Boolean(ln.is_emergency)} onChange={(e) => { const arr = [...form.items]; arr[idx].is_emergency = e.target.checked; setForm({ ...form, items: arr }) }} />
+                    Emergency Procurement for this line (Expedited)
+                  </label>
                 </div>
               ))}
             </div>
+            <p className="mt-1 text-[11px] text-slate-500">Mark emergency status per line. If any line is marked, the PR uses the emergency approval route.</p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="flex items-center gap-2"><input type="checkbox" checked={form.is_emergency} onChange={(e) => setForm({ ...form, is_emergency: e.target.checked })} /> Emergency Procurement (Expedited)</label>
             <label className="flex items-center gap-2"><input type="checkbox" checked={form.is_single_source} onChange={(e) => setForm({ ...form, is_single_source: e.target.checked })} /> Single-Source Exception</label>
           </div>
 

@@ -14,6 +14,7 @@ router = APIRouter(prefix="/api/requisitions", tags=["Purchase Requisitions"])
 class PRLineInput(BaseModel):
     requirement_id: Optional[str] = None
     pr_type: Optional[str] = None
+    is_emergency: bool = False
     item_id: Optional[str] = ""
     item_name: str
     category: str
@@ -248,6 +249,7 @@ async def create_requisition(
         line_docs.append({
             "requirement_id": line.requirement_id or "",
             "pr_type": line.pr_type or payload.pr_type,
+            "is_emergency": bool(line.is_emergency or payload.is_emergency),
             "item_id": line.item_id or "",
             "item_name": line.item_name,
             "category": line.category,
@@ -263,8 +265,9 @@ async def create_requisition(
     line_pr_types = {line["pr_type"] for line in line_docs}
     effective_pr_type = next(iter(line_pr_types)) if len(line_pr_types) == 1 else "Mixed"
     routing_pr_type = effective_pr_type if effective_pr_type != "Mixed" else "From Requirement"
+    is_emergency = any(line["is_emergency"] for line in line_docs)
     routing = await _determine_procurement_route(
-        total_val, line_docs, payload.is_emergency, payload.is_single_source, payload.is_planned, routing_pr_type
+        total_val, line_docs, is_emergency, payload.is_single_source, payload.is_planned, routing_pr_type
     )
     splitting = await _detect_purchase_splitting(db, payload.department_id, payload.procurement_category, total_val)
 
@@ -289,7 +292,7 @@ async def create_requisition(
         "justification": payload.justification,
         "brand_specific_justification": payload.brand_specific_justification or "",
         "required_delivery_date": payload.required_delivery_date,
-        "is_emergency": payload.is_emergency,
+        "is_emergency": is_emergency,
         "is_single_source": payload.is_single_source,
         "single_source_justification": payload.single_source_justification or "",
         "is_planned": payload.is_planned,
@@ -340,8 +343,8 @@ async def create_requisition(
                 },
             )
 
-    if payload.is_emergency or payload.is_single_source or splitting:
-        exc_type = "Emergency" if payload.is_emergency else ("Single-Source" if payload.is_single_source else "Policy-Override")
+    if is_emergency or payload.is_single_source or splitting:
+        exc_type = "Emergency" if is_emergency else ("Single-Source" if payload.is_single_source else "Policy-Override")
         exc_id = await next_sequence_code("EXC", include_year=False, pad=4)
         await db["exceptions"].insert_one({
             "id": exc_id,
@@ -363,7 +366,7 @@ async def create_requisition(
         title=f"PR Awaiting Budget & Approval: {pr_id}",
         message=f"{payload.department_name} PR for ₹{total_val:,.2f} ({routing['route']}) needs {routing['required_approver']} review.",
         category="Procurement",
-        severity="warning" if (not budget_sufficient or payload.is_emergency or splitting) else "info",
+        severity="warning" if (not budget_sufficient or is_emergency or splitting) else "info",
         target_roles=["Finance Officer", routing["required_approver"]],
         entity_type="PurchaseRequisition",
         entity_id=pr_id,
