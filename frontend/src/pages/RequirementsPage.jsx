@@ -464,9 +464,8 @@ export default function RequirementsPage() {
             </div>
           </div>
           <div>
-            <label className="block font-semibold text-slate-700 mb-1">Purpose & Justification *</label>
+            <label className="block font-semibold text-slate-700 mb-1">Purpose & Justification (Optional)</label>
             <input
-              required
               value={form.purpose}
               onChange={(e) => setForm({ ...form, purpose: e.target.value })}
               className="w-full rounded-xl border border-slate-300 px-3 py-2"
@@ -474,9 +473,8 @@ export default function RequirementsPage() {
             />
           </div>
           <div>
-            <label className="block font-semibold text-slate-700 mb-1">Specification / Description *</label>
+            <label className="block font-semibold text-slate-700 mb-1">Specification / Description (Optional)</label>
             <textarea
-              required
               rows={2}
               value={form.description}
               onChange={(e) => setForm({ ...form, description: e.target.value })}

@@ -15,10 +15,10 @@ class RequirementCreate(BaseModel):
     item_name: str
     category: str
     item_type: str = "Consumable"  # Consumable, Returnable, Capital Asset, Service
-    description: str
+    description: str = ""
     quantity: float
     unit_of_measurement: str = "Nos"
-    purpose: str
+    purpose: str = ""
     required_by_date: str
     priority: str = "Normal"  # Low, Normal, High, Urgent, Emergency
     estimated_unit_cost: Optional[float] = 0.0
