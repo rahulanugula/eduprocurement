@@ -2,10 +2,12 @@ import React, { useEffect, useState } from 'react'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import {
   Activity,
+  Award,
   BarChart3,
   Bell,
   Boxes,
   Building2,
+  CalendarRange,
   CheckCheck,
   CheckSquare,
   ClipboardCheck,
