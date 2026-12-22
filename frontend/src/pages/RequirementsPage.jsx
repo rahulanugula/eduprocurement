@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { CheckCircle2, Eye, PackageCheck, Plus, Search, Upload, XCircle } from 'lucide-react'
 import api, { extractError, formatCurrency } from '../api/client'
 import { useAuth } from '../context/AuthContext'
@@ -8,14 +9,17 @@ import StatusBadge from '../components/StatusBadge'
 import WorkflowTimeline from '../components/WorkflowTimeline'
 
 export default function RequirementsPage() {
+  const [urlParams] = useSearchParams()
   const { user, hasRole } = useAuth()
   const { addToast } = useToast()
   const [reqs, setReqs] = useState([])
   const [items, setItems] = useState([])
   const [stores, setStores] = useState([])
+  const [issues, setIssues] = useState([])
   const [catalogItemInput, setCatalogItemInput] = useState('')
+  const [lineDrafts, setLineDrafts] = useState([])
   const [search, setSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState('')
+  const [statusFilter, setStatusFilter] = useState(urlParams.get('status') || '')
   const [loading, setLoading] = useState(true)
 
   const [createOpen, setCreateOpen] = useState(false)
@@ -23,6 +27,8 @@ export default function RequirementsPage() {
   const [stockModal, setStockModal] = useState(null)
   const [stockPreview, setStockPreview] = useState(null)
   const [reviewModal, setReviewModal] = useState(null)
+  const [receiptIssue, setReceiptIssue] = useState(null)
+  const [receiptForm, setReceiptForm] = useState({ received_qty: '', condition: 'Good', discrepancy_type: '', remarks: '' })
 
   const [form, setForm] = useState({
     item_id: '',
@@ -54,14 +60,16 @@ export default function RequirementsPage() {
   const loadData = async () => {
     setLoading(true)
     try {
-      const [rRes, iRes, sRes] = await Promise.all([
+      const [rRes, iRes, sRes, issueRes] = await Promise.all([
         api.get('/requirements'),
         api.get('/inventory/items'),
         api.get('/inventory/stores'),
+        api.get('/inventory/issues'),
       ])
       setReqs(rRes.data || [])
       setItems(iRes.data || [])
       setStores(sRes.data || [])
+      setIssues(issueRes.data || [])
     } catch (err) {
       addToast(extractError(err), 'error')
     } finally {
@@ -72,6 +80,10 @@ export default function RequirementsPage() {
   useEffect(() => {
     loadData()
   }, [])
+
+  useEffect(() => {
+    setStatusFilter(urlParams.get('status') || '')
+  }, [urlParams])
 
   const handleItemSelect = (itemId) => {
     const found = items.find((i) => i.id === itemId)
@@ -108,12 +120,20 @@ export default function RequirementsPage() {
   const handleCreate = async (e) => {
     e.preventDefault()
     try {
+      const currentLine = {
+        item_id: form.item_id || null, item_name: form.item_name,
+        category: form.category, item_type: form.item_type,
+        description: form.description, quantity: Number(form.quantity),
+        unit_of_measurement: form.unit_of_measurement,
+      }
+      const lines = [...lineDrafts, ...(currentLine.item_name.trim() ? [currentLine] : [])]
       await api.post('/requirements', {
         ...form,
-        quantity: Number(form.quantity),
+        lines,
       })
       addToast('Requirement raised successfully', 'success')
       setCreateOpen(false)
+      setLineDrafts([])
       loadData()
     } catch (err) {
       addToast(extractError(err), 'error')
@@ -192,12 +212,27 @@ export default function RequirementsPage() {
     }
   }
 
+  const submitReceipt = async (e) => {
+    e.preventDefault()
+    try {
+      await api.post(`/requirements/issues/${receiptIssue.id}/receipt`, {
+        ...receiptForm, received_qty: Number(receiptForm.received_qty),
+      })
+      addToast('Receipt report recorded', 'success')
+      setReceiptIssue(null)
+      loadData()
+    } catch (err) { addToast(extractError(err), 'error') }
+  }
+
   const canReview = hasRole('Department Head (HOD)', 'Principal', 'Management/Admin', 'System Administrator')
   const canStockCheck = hasRole('Store Manager', 'System Administrator', 'Management/Admin')
   const canRaiseRequirement = !hasRole('Store Manager')
 
   const filtered = reqs.filter((r) => {
     if (statusFilter && r.status !== statusFilter) return false
+    const receiptFilter = urlParams.get('receipt')
+    if (receiptFilter === 'pending' && !issues.some((issue) => issue.reference_id === r.id && (!issue.receipt_status || issue.receipt_status === 'Awaiting Acknowledgement'))) return false
+    if (receiptFilter === 'disputed' && !issues.some((issue) => issue.reference_id === r.id && issue.receipt_status === 'Discrepancy - Under Review')) return false
     if (search) {
       const s = search.toLowerCase()
       return (
@@ -246,7 +281,7 @@ export default function RequirementsPage() {
           className="rounded-xl border border-slate-200 px-3 py-2 text-xs bg-white"
         >
           <option value="">All Statuses</option>
-          {['Draft', 'Submitted', 'Stock Check', 'Stock Reserved', 'Partially Fulfilled', 'Fulfilled', 'Procurement Required', 'Returned for Modification', 'Rejected', 'Closed'].map((s) => (
+          {['Draft', 'Submitted', 'Stock Check', 'Stock Reserved', 'Partially Fulfilled', 'Issued - Awaiting Acknowledgement', 'Receipt Discrepancy - Under Review', 'Fulfilled', 'Pending Stock', 'Returned for Modification', 'Rejected', 'Cancelled', 'Closed'].map((s) => (
             <option key={s} value={s}>{s}</option>
           ))}
         </select>
@@ -326,7 +361,7 @@ export default function RequirementsPage() {
                           <button
                             onClick={() => {
                               setReviewModal(r)
-                              setReviewForm({ decision: 'Approve', reason: 'Verified departmental need' })
+                              setReviewForm({ decision: 'Approve', reason: '' })
                             }}
                             className="rounded-lg bg-emerald-600 text-white px-2.5 py-1 text-[11px] font-semibold hover:bg-emerald-700"
                           >
@@ -349,6 +384,12 @@ export default function RequirementsPage() {
                             Handover Reserved
                           </button>
                         )}
+                        {issues.filter((issue) => issue.reference_id === r.id && (!issue.receipt_status || issue.receipt_status === 'Awaiting Acknowledgement')).map((issue) => (
+                          <button key={issue.id} onClick={() => {
+                            setReceiptIssue(issue)
+                            setReceiptForm({ received_qty: String(issue.quantity), condition: 'Good', discrepancy_type: '', remarks: '' })
+                          }} className="rounded-lg bg-teal-600 text-white px-2.5 py-1 text-[11px] font-semibold">Confirm receipt</button>
+                        ))}
                       </div>
                     </td>
                   </tr>
@@ -360,13 +401,19 @@ export default function RequirementsPage() {
       </div>
 
       {/* Create Requirement Modal */}
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Raise Departmental Requirement" subtitle="Mandatory Stock Check runs after HOD approval before any external purchase.">
+      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Raise a Requirement" subtitle="Add one or more items to the same request.">
         <form onSubmit={handleCreate} className="space-y-4 text-xs">
+          {lineDrafts.length > 0 && <div className="space-y-2 rounded-xl bg-slate-50 p-3">
+            <p className="font-semibold text-slate-700">Items in this request</p>
+            {lineDrafts.map((line, index) => <div key={`${line.item_id}-${index}`} className="flex items-center justify-between rounded-lg bg-white px-3 py-2">
+              <span>{line.item_name} · {line.quantity} {line.unit_of_measurement}</span>
+              <button type="button" aria-label={`Remove ${line.item_name}`} onClick={() => setLineDrafts((old) => old.filter((_, i) => i !== index))} className="text-rose-600">Remove</button>
+            </div>)}
+          </div>}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Link Catalog Item *</label>
               <input
-                required
                 list="requirement-catalog-items"
                 value={catalogItemInput}
                 onChange={(e) => {
@@ -374,7 +421,9 @@ export default function RequirementsPage() {
                   setCatalogItemInput(value)
                   const found = items.find((it) => `${it.name} (${it.item_code})` === value)
                   if (found) handleItemSelect(found.id)
-                  else setForm((f) => ({ ...f, item_id: '' }))
+                  else setForm((f) => f.item_id
+                    ? { ...f, item_id: '', item_name: '', category: 'Stationery & Classroom', item_type: 'Consumable', unit_of_measurement: 'Nos' }
+                    : f)
                 }}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2"
                 placeholder="Search catalog or type a custom item"
@@ -388,7 +437,7 @@ export default function RequirementsPage() {
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Item / Service Name *</label>
               <input
-                required
+                required={lineDrafts.length === 0}
                 value={form.item_name}
                 onChange={(e) => setForm({ ...form, item_name: e.target.value })}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2"
@@ -398,6 +447,7 @@ export default function RequirementsPage() {
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Category *</label>
               <select
+                disabled={Boolean(form.item_id)}
                 value={form.category}
                 onChange={(e) => setForm({ ...form, category: e.target.value })}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2"
@@ -410,6 +460,7 @@ export default function RequirementsPage() {
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Item Type *</label>
               <select
+                disabled={Boolean(form.item_id)}
                 value={form.item_type}
                 onChange={(e) => setForm({ ...form, item_type: e.target.value })}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2"
@@ -424,10 +475,10 @@ export default function RequirementsPage() {
               <label className="block font-semibold text-slate-700 mb-1">Quantity *</label>
               <input
                 type="number"
-                min="0.01"
-                step="0.01"
+                min={['Nos', 'No', 'Pcs', 'Pc', 'Pieces', 'Number of Items'].includes(form.unit_of_measurement) ? '1' : '0.01'}
                 required
                 value={form.quantity}
+                step={['Nos', 'No', 'Pcs', 'Pc', 'Pieces', 'Number of Items'].includes(form.unit_of_measurement) ? '1' : 'any'}
                 onChange={(e) => setForm({ ...form, quantity: e.target.value })}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2"
               />
@@ -435,6 +486,7 @@ export default function RequirementsPage() {
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Unit of Measurement *</label>
               <input
+                readOnly={Boolean(form.item_id)}
                 required
                 value={form.unit_of_measurement}
                 onChange={(e) => setForm({ ...form, unit_of_measurement: e.target.value })}
@@ -500,6 +552,12 @@ export default function RequirementsPage() {
             Submit immediately for HOD approval (uncheck to save as Draft)
           </label>
           <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={() => {
+              if (!form.item_name.trim() || Number(form.quantity) <= 0) return
+              setLineDrafts((old) => [...old, { item_id: form.item_id || null, item_name: form.item_name, category: form.category, item_type: form.item_type, description: form.description, quantity: Number(form.quantity), unit_of_measurement: form.unit_of_measurement }])
+              setForm((old) => ({ ...old, item_id: '', item_name: '', description: '', quantity: 1, unit_of_measurement: 'Nos' }))
+              setCatalogItemInput('')
+            }} className="mr-auto rounded-xl border border-brand-200 px-4 py-2 font-semibold text-brand-700">Add another item</button>
             <button type="button" onClick={() => setCreateOpen(false)} className="rounded-xl border border-slate-200 px-4 py-2 font-semibold">Cancel</button>
             <button type="submit" className="rounded-xl bg-brand-600 text-white px-5 py-2 font-semibold hover:bg-brand-700">Save Requirement</button>
           </div>
@@ -525,7 +583,7 @@ export default function RequirementsPage() {
           <div>
             <label className="block font-semibold text-slate-700 mb-1">Reason / Comments *</label>
             <textarea
-              required
+              required={reviewForm.decision !== 'Approve'}
               rows={3}
               value={reviewForm.reason}
               onChange={(e) => setReviewForm({ ...reviewForm, reason: e.target.value })}
@@ -536,6 +594,25 @@ export default function RequirementsPage() {
             <button type="button" onClick={() => setReviewModal(null)} className="rounded-xl border border-slate-200 px-4 py-2 font-semibold">Close</button>
             <button type="submit" className="rounded-xl bg-emerald-600 text-white px-5 py-2 font-semibold hover:bg-emerald-700">Confirm Decision</button>
           </div>
+        </form>
+      </Modal>
+
+      <Modal open={!!receiptIssue} onClose={() => setReceiptIssue(null)} title="Confirm items received">
+        <form onSubmit={submitReceipt} className="space-y-3 text-xs">
+          <p>Issued: {receiptIssue?.quantity} {receiptIssue?.unit_of_measurement || ''}</p>
+          <label className="block font-semibold">Quantity physically received
+            <input type="number" min="0" step="any" required value={receiptForm.received_qty} onChange={(e) => setReceiptForm({ ...receiptForm, received_qty: e.target.value })} className="mt-1 w-full rounded-xl border px-3 py-2" />
+          </label>
+          <label className="block font-semibold">Condition
+            <select value={receiptForm.condition} onChange={(e) => setReceiptForm({ ...receiptForm, condition: e.target.value })} className="mt-1 w-full rounded-xl border px-3 py-2"><option>Good</option><option>Damaged</option></select>
+          </label>
+          <label className="block font-semibold">Discrepancy type (if anything differs)
+            <select value={receiptForm.discrepancy_type} onChange={(e) => setReceiptForm({ ...receiptForm, discrepancy_type: e.target.value })} className="mt-1 w-full rounded-xl border px-3 py-2"><option value="">No discrepancy</option><option>Shortage</option><option>Damaged</option><option>Wrong item</option><option>Not received</option></select>
+          </label>
+          <label className="block font-semibold">Details
+            <textarea value={receiptForm.remarks} onChange={(e) => setReceiptForm({ ...receiptForm, remarks: e.target.value })} className="mt-1 w-full rounded-xl border px-3 py-2" rows={3} />
+          </label>
+          <div className="flex justify-end gap-2"><button type="button" onClick={() => setReceiptIssue(null)} className="rounded-xl border px-4 py-2">Cancel</button><button className="rounded-xl bg-brand-600 px-4 py-2 font-semibold text-white">Submit receipt</button></div>
         </form>
       </Modal>
 

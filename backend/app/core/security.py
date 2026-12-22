@@ -107,6 +107,36 @@ def user_has_any_role(user: Dict[str, Any], allowed_roles: List[str]) -> bool:
     return bool(roles.intersection(allowed_roles))
 
 
+def is_requester(user: Dict[str, Any]) -> bool:
+    return "Requester" in get_effective_roles(user)
+
+
+def can_view_requirement(user: Dict[str, Any], requirement: Dict[str, Any]) -> bool:
+    """Resource-level requirement scope; UI module visibility is not authorization."""
+    roles = set(get_effective_roles(user))
+    if roles.intersection({"System Administrator", "Management/Admin", "Principal"}):
+        return True
+    if "Requester" in roles:
+        return requirement.get("requester_id") == user.get("id")
+    if "Department Head (HOD)" in roles:
+        assigned = set(user.get("department_ids") or [])
+        if user.get("department_id"):
+            assigned.add(user["department_id"])
+        return bool(requirement.get("department_id") and requirement["department_id"] in assigned)
+    if "Store Manager" in roles:
+        return requirement.get("status") in {
+            "Approved", "Stock Check", "Stock Reserved", "Partially Fulfilled",
+            "Pending Stock", "Issued - Awaiting Acknowledgement",
+            "Receipt Discrepancy - Under Review",
+        }
+    return False
+
+
+def require_requirement_scope(user: Dict[str, Any], requirement: Dict[str, Any]) -> None:
+    if not can_view_requirement(user, requirement):
+        raise HTTPException(status_code=404, detail="Requirement not found")
+
+
 async def get_current_user(token: str = Depends(oauth2_scheme)) -> Dict[str, Any]:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,

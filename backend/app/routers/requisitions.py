@@ -160,7 +160,7 @@ async def _detect_purchase_splitting(
 async def list_requisitions(
     status: Optional[str] = Query(None),
     department_id: Optional[str] = Query(None),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_roles(["Procurement Officer", "Department Head (HOD)", "Store Manager", "Principal", "Management/Admin", "Finance Officer", "System Administrator"])),
 ):
     db = get_db()
     filt: Dict[str, Any] = {}
@@ -168,6 +168,10 @@ async def list_requisitions(
         filt["status"] = status
     if department_id:
         filt["department_id"] = department_id
+    roles = set(current_user.get("roles") or [current_user.get("role")])
+    if "Department Head (HOD)" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Procurement Officer", "Finance Officer"}):
+        assigned = list(set(current_user.get("department_ids") or []) | ({current_user["department_id"]} if current_user.get("department_id") else set()))
+        filt["department_id"] = {"$in": assigned}
     docs = await db["purchase_requisitions"].find(filt).sort("created_at", -1).to_list(500)
     for d in docs:
         d.pop("_id", None)
@@ -175,11 +179,18 @@ async def list_requisitions(
 
 
 @router.get("/{pr_id}")
-async def get_requisition(pr_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_requisition(pr_id: str, current_user: Dict[str, Any] = Depends(require_roles(["Procurement Officer", "Department Head (HOD)", "Store Manager", "Principal", "Management/Admin", "Finance Officer", "System Administrator"]))):
     db = get_db()
     doc = await db["purchase_requisitions"].find_one({"id": pr_id})
     if not doc:
         raise HTTPException(status_code=404, detail="Purchase Requisition not found")
+    roles = set(current_user.get("roles") or [current_user.get("role")])
+    if "Department Head (HOD)" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Procurement Officer", "Finance Officer"}):
+        assigned = set(current_user.get("department_ids") or [])
+        if current_user.get("department_id"):
+            assigned.add(current_user["department_id"])
+        if doc.get("department_id") not in assigned:
+            raise HTTPException(status_code=404, detail="Purchase Requisition not found")
     doc.pop("_id", None)
     return doc
 

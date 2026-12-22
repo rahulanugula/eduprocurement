@@ -61,6 +61,42 @@ export default function DashboardPage() {
 
   const { kpis, charts, action_items } = data
 
+  if (hasRole('Requester')) {
+    const personalCards = [
+      ['My requirements', kpis.total_requirements, '/requirements'],
+      ['Awaiting review', kpis.pending_approvals, '/requirements?status=Submitted'],
+      ['Returned for correction', kpis.returned_for_modification, '/requirements?status=Returned%20for%20Modification'],
+      ['Ready for collection', kpis.ready_for_collection, '/requirements?status=Stock%20Reserved'],
+      ['Receipts to acknowledge', kpis.awaiting_receipt, '/requirements?receipt=pending'],
+      ['Receipt discrepancies', kpis.receipt_discrepancies, '/requirements?receipt=disputed'],
+    ]
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-2xl font-bold text-slate-900">Welcome, {user?.full_name}</h2>
+          <p className="mt-1 text-sm text-slate-500">Your requests and items that need your attention.</p>
+          <button onClick={() => navigate('/requirements')} className="mt-4 rounded-xl bg-brand-600 px-4 py-2.5 text-xs font-semibold text-white">+ Raise a requirement</button>
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {personalCards.map(([label, value, route]) => (
+            <button key={label} onClick={() => navigate(route)} className="rounded-2xl border border-slate-200 bg-white p-5 text-left hover:border-brand-300">
+              <p className="text-2xl font-bold text-slate-900">{value ?? 0}</p>
+              <p className="mt-1 text-sm text-slate-600">{label}</p>
+            </button>
+          ))}
+        </div>
+        {action_items?.length > 0 && (
+          <section className="rounded-2xl border border-amber-200 bg-amber-50 p-4">
+            <h3 className="font-semibold text-amber-900">Action required</h3>
+            <div className="mt-3 space-y-2">
+              {action_items.map((item) => <button key={item.id + item.type} onClick={() => navigate(item.route)} className="block w-full rounded-xl bg-white p-3 text-left text-sm">{item.id}: {item.title}</button>)}
+            </div>
+          </section>
+        )}
+      </div>
+    )
+  }
+
   const kpiCards = [
     { label: 'Total Requirements', value: kpis.total_requirements, icon: FileText, color: 'text-brand-600 bg-brand-50', to: '/requirements' },
     { label: 'Pending Approvals', value: kpis.pending_approvals, icon: Clock, color: 'text-amber-600 bg-amber-50', to: '/approvals' },

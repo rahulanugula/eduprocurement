@@ -5,7 +5,7 @@ from fastapi.responses import Response
 
 from app.core.audit import get_config_value
 from app.core.database import get_db
-from app.core.security import get_current_user, get_effective_roles
+from app.core.security import get_current_user, get_effective_roles, is_requester
 from app.routers.contracts import _enrich_contract_expiry
 from app.routers.inventory import _recompute_item_totals
 from app.utils.exports import generate_excel_report, generate_pdf_report
@@ -34,12 +34,33 @@ REPORT_CATALOG = [
 
 @router.get("/catalog")
 async def get_report_catalog(current_user: Dict[str, Any] = Depends(get_current_user)):
+    if is_requester(current_user):
+        return []
     return REPORT_CATALOG
 
 
 @router.get("/dashboard")
 async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_user)):
     db = get_db()
+    if is_requester(current_user) and not set(get_effective_roles(current_user)).intersection({"System Administrator", "Management/Admin", "Principal"}):
+        own = await db["requirements"].find({"requester_id": current_user["id"]}).to_list(1000)
+        own_req_ids = [req["id"] for req in own]
+        issues = await db["stock_issues"].find({"reference_type": "Requirement", "reference_id": {"$in": own_req_ids}}).to_list(500) if own_req_ids else []
+        awaiting_receipt = sum(1 for issue in issues if issue.get("receipt_status") != "Acknowledged")
+        returned = sum(1 for req in own if req.get("status") == "Returned for Modification")
+        pending = sum(1 for req in own if req.get("status") in {"Submitted", "Under Review"})
+        ready = sum(1 for req in own if req.get("status") == "Stock Reserved")
+        action_items = []
+        for req in own:
+            if req.get("status") == "Returned for Modification":
+                action_items.append({"type": "Action Required", "id": req["id"], "title": "Returned for correction", "route": f"/requirements?status=Returned%20for%20Modification"})
+        return {
+            "kpis": {"total_requirements": len(own), "pending_approvals": pending,
+                     "returned_for_modification": returned, "ready_for_collection": ready,
+                     "awaiting_receipt": awaiting_receipt,
+                     "receipt_discrepancies": sum(1 for issue in issues if issue.get("receipt_status") == "Discrepancy - Under Review")},
+            "charts": {}, "action_items": action_items[:12],
+        }
     reqs = await db["requirements"].find({}).to_list(1000)
     prs = await db["purchase_requisitions"].find({}).to_list(1000)
     rfqs = await db["rfqs"].find({}).to_list(1000)
@@ -322,6 +343,8 @@ async def _build_report_dataset(report_key: str) -> Tuple[str, List[str], List[L
 
 @router.get("/preview/{report_key}")
 async def preview_report(report_key: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    if is_requester(current_user) or "reports" not in (current_user.get("allowed_modules") or []):
+        raise HTTPException(status_code=403, detail="Report access is not permitted")
     title, headers, rows = await _build_report_dataset(report_key)
     return {"title": title, "headers": headers, "rows": rows}
 
@@ -332,6 +355,8 @@ async def export_report(
     fmt: str = Query("excel", pattern="^(excel|pdf)$"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
+    if is_requester(current_user) or "reports" not in (current_user.get("allowed_modules") or []):
+        raise HTTPException(status_code=403, detail="Report export is not permitted")
     title, headers, rows = await _build_report_dataset(report_key)
     if fmt == "excel":
         data = generate_excel_report(title, headers, rows)

@@ -5,7 +5,7 @@ from pydantic import BaseModel
 
 from app.core.audit import create_notification, log_audit, next_sequence_code, utc_now_iso
 from app.core.database import get_db
-from app.core.security import enforce_segregation_of_duties, get_current_user, require_roles
+from app.core.security import enforce_segregation_of_duties, get_current_user, require_roles, get_effective_roles
 
 router = APIRouter(prefix="/api/inventory", tags=["Inventory & Stores"])
 
@@ -220,6 +220,8 @@ async def post_stock_ledger(
 
 @router.get("/stores")
 async def list_stores(current_user: Dict[str, Any] = Depends(get_current_user)):
+    if "Requester" in get_effective_roles(current_user):
+        return []
     db = get_db()
     docs = await db["store_locations"].find({}).sort("name", 1).to_list(100)
     for d in docs:
@@ -265,6 +267,26 @@ async def list_items(
 ):
     db = get_db()
     items = await db["inventory_items"].find({}).sort("name", 1).to_list(500)
+    requester_view = "Requester" in get_effective_roles(current_user)
+    if requester_view:
+        result = []
+        term = (search or "").strip().casefold()
+        for item in items:
+            if not item.get("is_active", True):
+                continue
+            if category and item.get("category") != category:
+                continue
+            if term and all(term not in str(item.get(key, "")).casefold() for key in ("name", "item_code", "category")):
+                continue
+            result.append({
+                "id": item.get("id"), "item_code": item.get("item_code"),
+                "name": item.get("name"), "category": item.get("category"),
+                "item_type": item.get("item_type"),
+                "unit_of_measurement": item.get("unit_of_measurement"),
+                "description": item.get("description", ""),
+                "availability": "Check with Store",
+            })
+        return result
     # Compute open incoming PO quantities per item to enforce replenishment formula
     open_pos = await db["purchase_orders"].find(
         {"status": {"$in": ["Approved", "Issued", "Vendor Acknowledged", "Partially Delivered"]}}
@@ -385,6 +407,8 @@ async def list_stock_transactions(
     limit: int = Query(150, le=500),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
+    if "Requester" in get_effective_roles(current_user):
+        raise HTTPException(status_code=403, detail="Stock ledger access is restricted")
     db = get_db()
     filt: Dict[str, Any] = {}
     if item_id:
@@ -507,6 +531,18 @@ async def transfer_stock(
 @router.get("/issues")
 async def list_stock_issues(current_user: Dict[str, Any] = Depends(get_current_user)):
     db = get_db()
+    roles = set(get_effective_roles(current_user))
+    if "Requester" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal"}):
+        own_req_ids = [r["id"] for r in await db["requirements"].find({"requester_id": current_user["id"]}).to_list(1000)]
+        docs = await db["stock_issues"].find({"$or": [
+            {"issued_to_id": current_user["id"]},
+            {"reference_type": "Requirement", "reference_id": {"$in": own_req_ids}},
+        ]}).sort("issued_at", -1).to_list(200)
+        for d in docs:
+            d.pop("_id", None)
+        return docs
+    if not roles.intersection({"Store Manager", "System Administrator", "Management/Admin", "Principal"}):
+        raise HTTPException(status_code=403, detail="Issue register access is restricted")
     docs = await db["stock_issues"].find({}).sort("issued_at", -1).to_list(200)
     for d in docs:
         d.pop("_id", None)
@@ -521,6 +557,16 @@ async def return_stock(
     if payload.quantity <= 0:
         raise HTTPException(status_code=400, detail="Return quantity must be positive")
     db = get_db()
+    if not payload.reference_issue_id:
+        raise HTTPException(status_code=400, detail="A return must reference its original issue")
+    issue = await db["stock_issues"].find_one({"id": payload.reference_issue_id})
+    if not issue:
+        raise HTTPException(status_code=404, detail="Original issue not found")
+    if issue.get("item_id") != payload.item_id or issue.get("store_id") != payload.store_id:
+        raise HTTPException(status_code=400, detail="Return item and store must match the original issue")
+    remaining = float(issue.get("quantity", 0)) - float(issue.get("returned_qty", 0))
+    if payload.quantity > remaining:
+        raise HTTPException(status_code=400, detail="Return quantity exceeds the outstanding issued quantity")
     ret_id = await next_sequence_code("RET", include_year=True, pad=5)
     txn_type = "RETURN_GOOD" if payload.condition == "Good" else "RETURN_DAMAGED"
     txn = await post_stock_ledger(
@@ -533,12 +579,9 @@ async def return_stock(
         reference_id=payload.reference_issue_id or ret_id,
         remarks=f"Returned by {payload.returned_by} ({payload.condition}): {payload.remarks}",
     )
-    if payload.reference_issue_id:
-        iss = await db["stock_issues"].find_one({"id": payload.reference_issue_id})
-        if iss:
-            new_ret = float(iss.get("returned_qty", 0)) + payload.quantity
-            status = "Returned" if new_ret >= float(iss.get("quantity", 0)) else "Partially Returned"
-            await db["stock_issues"].update_one({"id": payload.reference_issue_id}, {"$set": {"returned_qty": new_ret, "status": status}})
+    new_ret = float(issue.get("returned_qty", 0)) + payload.quantity
+    status = "Returned" if new_ret >= float(issue.get("quantity", 0)) else "Partially Returned"
+    await db["stock_issues"].update_one({"id": payload.reference_issue_id}, {"$set": {"returned_qty": new_ret, "status": status}})
 
     await log_audit(current_user, txn_type, "Inventory", "StockReturn", ret_id, new_value=txn, reason=payload.remarks)
     txn.pop("_id", None)
