@@ -4,8 +4,8 @@
 **Project:** Prakriti School Procurement, Stores & Inventory  
 **Phase:** Phase 1, without Purchase Requisition (PR)  
 **Prepared:** 22 December 2026  
-**Purpose:** Review and approval before development  
-**Status:** Analysis only — no source code changes have been made
+**Purpose:** Approved implementation baseline<br>
+**Status:** Approved by the user on 23 December 2026; implementation authorized, with open dependencies tracked below
 
 ---
 
@@ -17,7 +17,7 @@ The work is specifically for the requester experience, including Dashboard and I
 
 Phase 1 must remain without PR. No new Phase 1 action may create or modify PR, RFQ, quotation, vendor, PO, external goods receipt, invoice, payment or later purchasing records. Existing downstream records and links must be preserved and available only to authorized roles. No policy or business rule should be invented to make an implementation convenient.
 
-The embedded kickoff prompt and mandatory instructions in the supplied documents are specification requirements. They do not override the owner's explicit sequence requiring review and approval before development. This report is therefore a plan, not a start of implementation.
+The embedded kickoff prompt and mandatory instructions in the supplied documents are specification requirements. The user approved this cumulative baseline and authorized implementation on 23 December 2026. The user confirmed SQL mode for staging and production on 23 December 2026. The authoritative Blueprint source and open business decisions remain unresolved; changes that depend on those facts remain gated. Phase 1 remains without PR.
 
 ### Source material availability
 
@@ -51,7 +51,7 @@ All defect causes below are repository-based hypotheses until reproduced in an a
 - **Frontend:** React, Vite, React Router, Axios and Tailwind-style utility classes.
 - **Backend:** FastAPI, Pydantic request models, JWT bearer authentication and router modules.
 - **Persistence:** MongoDB/document API, local JSON fallback, or SQL adapter. The SQL adapter currently stores JSON documents in a generic `eduprocure_records` table, rather than normalized requirement/line tables with foreign keys.
-- **Configuration:** `backend/app/core/config.py` defaults `DB_MODE` to `sql`, but actual deployed mode is unknown. `docker-compose.yml` provisions MongoDB. Confirm staging and production modes before selecting transaction and migration design.
+- **Configuration:** The user confirmed SQL mode for staging and production on 23 December 2026. `backend/app/core/config.py` defaults `DB_MODE` to `sql`; `docker-compose.yml` also provisions MongoDB for local/container use. The deployed SQL engine/version and backup/restore procedure still need confirmation.
 - **Tests/migrations:** No repository test suite or migration framework was found in the inspected source tree.
 
 ### 3.2 Existing request and dashboard flow
@@ -66,7 +66,7 @@ All defect causes below are repository-based hypotheses until reproduced in an a
 
 ### 3.4 Data integrity and workflow
 
-`post_stock_ledger` updates an inventory item and then inserts a transaction. Requirement and issue routes make additional writes outside that operation. This is not an atomic business transaction across the balance, ledger, reservation, issue, requirement, receipt/custody and audit state. The local JSON and current SQL document adapter do not provide equivalent multi-record guarantees. The transaction design must match the real deployment database.
+At baseline, `post_stock_ledger` updated an inventory item and then inserted a transaction, while requirement and issue routes made additional writes outside that operation. The SQL adapter now supports an outer transaction shared by collection operations, with a database-level lock row to serialize competing writes across app processes. Requirement and inventory write routes use this transaction scope, covering balances, ledger, reservations, issues, requirements, receipt/custody and audit writes. Local JSON and Mongo adapters retain their existing non-transactional behavior. SQL rollback and competing-writer smoke checks passed against SQLite; the deployed SQL engine has not yet been independently exercised.
 
 There is no independent recipient receipt-acknowledgement/discrepancy API or data model. Existing close logic accepts broad status checks and is not based on per-line approved, issued, acknowledged, disputed and outstanding quantities.
 
@@ -167,7 +167,7 @@ Direct issue, reserved handover, reservation release and return must validate cu
 
 ### 5.5 Database and migration implications
 
-First confirm the deployed DB mode. If the production target is MongoDB, define the transaction/session and replica-set prerequisites. If it is SQL, decide whether to keep the JSON adapter with a carefully scoped transactional extension or introduce normalized tables. Local JSON should not be used to claim production-grade multi-record atomicity. Document the chosen path, constraints and migration before implementation.
+SQL mode is confirmed for staging and production. The implementation keeps the current JSON-document SQL adapter and adds a shared transaction scope plus a database-level write lock row; it does not introduce normalized requirement tables. `backend/migrations/phase1_requirement_line_backfill.py` provides a read-only dry run by default and an explicit apply mode that requires a pre-change snapshot directory. Rehearse this migration against a staging copy and verify it against the deployed SQL engine/version and backup/restore process before any production decision. Local JSON and Mongo adapters do not gain equivalent multi-record transaction guarantees.
 
 Migration must be staged and reversible. Inventory legacy invalid quantities, UOM/master contradictions, missing issue links and historical issues without receipt proof. Preserve these as reported exceptions; never round quantities, fabricate acknowledgements/issues or change stock to hide inconsistencies. Mark unverified historical receipts as **Legacy — Unverified**. Preserve PR and downstream records exactly.
 
@@ -223,7 +223,7 @@ Migration must be staged and reversible. Inventory legacy invalid quantities, UO
 ### Dependencies
 
 - Authoritative Process Blueprint file and confirmation of whether the found PDF is equivalent.
-- Confirmed production/staging database mode, version, transaction support, backup and restore procedure.
+- SQL mode is confirmed for production/staging; the specific SQL engine/version, transaction isolation and backup/restore procedure remain to be recorded.
 - Existing isolated test/staging environment and synthetic user/department/store assignments.
 - Approved UOM/precision/max rules, report visibility, availability disclosure and role/location assignments.
 - Attachment type/size/retention policy and notification/reminder policy.
@@ -234,7 +234,7 @@ Migration must be staged and reversible. Inventory legacy invalid quantities, UO
 |---|---|
 | Authorization spans shared APIs and reporting; hiding navigation alone will not fix leakage. | P0 endpoint/query-level scope tests across direct URLs, aggregates, previews, exports, attachments and notifications. |
 | Multi-line migration changes references used by stock, returns and PR history. | Stable line IDs; mapping table; preserve headers/history; verify reference counts before/after. |
-| Persistence modes have unequal atomicity and concurrency behavior. | Confirm target first; implement transaction strategy specifically for deployment DB; test rollback and competing updates. |
+| SQL engine/version and persistence modes may differ in transaction and concurrency behavior. | SQL mode is confirmed; verify the database-level lock, rollback and competing-update behavior against the deployed engine and retain separate non-SQL adapter limitations. |
 | Legacy records contain invalid quantities or inconsistent master values. | Exception report; preserve source values/history; no silent normalization or destructive repair. |
 | Existing issue/return links may be missing. | Reconcile against evidence; do not fabricate issue or custody records. |
 | Receipt acknowledgement could be conflated with return or stock movement. | Separate receipt event/discrepancy from ledger and custody; assert no stock delta on acknowledgement. |
@@ -273,7 +273,7 @@ For every scenario record: ID, build/commit, environment, synthetic actor/role, 
 ## 9. Business requirements needing clarification
 
 1. **Blueprint:** Is `Process Blueprint procurement.pdf` the authoritative supplied Blueprint, or can the cited DOCX be provided?
-2. **Database:** Which DB mode/version is used in staging and production? What transaction and restore guarantees are available?
+2. **Database:** SQL mode is confirmed. Which SQL engine/version is deployed, and what transaction isolation and restore guarantees are available?
 3. **Requester availability:** Exact store quantities or qualitative availability only? Which locations and item fields may be shown?
 4. **Role scope:** How are multi-department requesters, HOD assignments, store-manager locations and delegation maintained/revoked?
 5. **Approval:** Does every request require HOD review? Who may approve/cancel across departments? What substitute approver/self-approval policy applies?
@@ -289,11 +289,11 @@ For every scenario record: ID, build/commit, environment, synthetic actor/role, 
 
 ## 10. Review and approval gate
 
-This report requests review of the technical assessment, work-package sequence and open decision list. **Development has not started.** Before implementation, confirm the Blueprint source, deployment DB mode, required business decisions and the migration/transaction strategy. Once the plan is approved, work can proceed in controlled packages with evidence against the 190 scenarios. Production deployment remains a separate owner approval after staging evidence and UAT.
+The user approved the technical assessment and work-package sequence and authorized implementation on 23 December 2026, then confirmed SQL mode for staging and production. Source work is underway in controlled packages. The Blueprint source, exact SQL engine/version and restore procedure, and required business decisions remain open dependencies; no unsupported business rule should be added while resolving them. SQL transaction rollback and competing-writer smoke checks passed on SQLite, but the 190 regression scenarios and independent QA retest remain release evidence requirements. Production deployment still needs separate owner approval after staging evidence and UAT.
 
 ### Approval record
 
-- Plan approved by: ______________________________
-- Date: ______________________________
-- Decisions/conditions: ______________________________
-- Authorized implementation start: ______________________________
+- Plan approved by: User (explicit approval in chat)
+- Date: 23 December 2026
+- Decisions/conditions: SQL mode confirmed on 23 December 2026. Open Blueprint, SQL engine/version, restore and business-policy dependencies in Sections 7 and 9 must not be guessed.
+- Authorized implementation start: Yes — controlled source work only; production deployment is not authorized.

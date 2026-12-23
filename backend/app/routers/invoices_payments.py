@@ -4,7 +4,7 @@ from pydantic import BaseModel
 
 from app.core.audit import create_notification, get_config_value, log_audit, next_sequence_code, utc_now_iso
 from app.core.database import get_db
-from app.core.security import enforce_segregation_of_duties, get_current_user, require_roles
+from app.core.security import enforce_segregation_of_duties, get_current_user, require_phase1_pr_enabled, require_roles
 from app.routers.budgets import post_budget_txn
 
 router = APIRouter(prefix="/api/invoices", tags=["Invoices, 3-Way Matching & Payments"])
@@ -176,6 +176,7 @@ async def register_invoice(
         require_roles(["Finance Officer", "Procurement Officer", "Management/Admin", "System Administrator"])
     ),
 ):
+    require_phase1_pr_enabled()
     db = get_db()
     vendor = await db["vendors"].find_one({"id": payload.vendor_id})
     if not vendor:
@@ -309,6 +310,7 @@ async def propose_payment(
         require_roles(["Finance Officer", "Procurement Officer", "Management/Admin", "System Administrator"])
     ),
 ):
+    require_phase1_pr_enabled()
     db = get_db()
     inv = await db["invoices"].find_one({"id": inv_id})
     if not inv:

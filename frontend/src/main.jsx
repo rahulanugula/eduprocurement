@@ -13,6 +13,20 @@ import InventoryPage from './pages/InventoryPage'
 import ModulePage, { ApprovalsPage, ReportsPage } from './pages/ModulePage'
 import './index.css'
 
+function RoleGuard({ modules, disallowPureRequester = false, children }) {
+  const { user, hasModule } = useAuth()
+  if (!user) return <Navigate to="/login" replace />
+  const userRoles = user.roles || [user.role]
+  const isPureRequester = userRoles.length > 0 && userRoles.every((r) => r === 'Requester')
+  if (disallowPureRequester && isPureRequester) {
+    return <Navigate to="/" replace />
+  }
+  if (modules && modules.length > 0 && !modules.some((m) => hasModule(m))) {
+    return <Navigate to="/" replace />
+  }
+  return children
+}
+
 function SessionRoutes() {
   const { user, loading } = useAuth()
 
@@ -26,22 +40,67 @@ function SessionRoutes() {
       <Route element={user ? <Layout /> : <Navigate to="/login" replace />}>
         <Route index element={<DashboardPage />} />
         <Route path="requirements" element={<RequirementsPage />} />
-        <Route path="requisitions" element={<RequisitionsPage />} />
-        <Route path="budgets" element={<BudgetsPage />} />
         <Route path="inventory" element={<InventoryPage />} />
-        <Route path="sourcing" element={<ModulePage moduleKey="sourcing" />} />
-        <Route path="vendors" element={<ModulePage moduleKey="vendors" />} />
-        <Route path="purchase-orders" element={<ModulePage moduleKey="purchase-orders" />} />
-        <Route path="receiving" element={<ModulePage moduleKey="receiving" />} />
-        <Route path="invoices" element={<ModulePage moduleKey="invoices" />} />
-        <Route path="assets" element={<ModulePage moduleKey="assets" />} />
-        <Route path="planning" element={<ModulePage moduleKey="planning" />} />
-        <Route path="contracts" element={<ModulePage moduleKey="contracts" />} />
-        <Route path="approvals" element={<ApprovalsPage />} />
-        <Route path="reports" element={<ReportsPage />} />
-        <Route path="governance" element={<ModulePage moduleKey="governance" />} />
-        <Route path="users" element={<ModulePage moduleKey="users" />} />
-        <Route path="settings" element={<ModulePage moduleKey="settings" />} />
+        <Route
+          path="requisitions"
+          element={<RoleGuard modules={['requisitions']} disallowPureRequester><RequisitionsPage /></RoleGuard>}
+        />
+        <Route
+          path="budgets"
+          element={<RoleGuard modules={['budgets']} disallowPureRequester><BudgetsPage /></RoleGuard>}
+        />
+        <Route
+          path="sourcing"
+          element={<RoleGuard modules={['sourcing']} disallowPureRequester><ModulePage moduleKey="sourcing" /></RoleGuard>}
+        />
+        <Route
+          path="vendors"
+          element={<RoleGuard modules={['vendors']} disallowPureRequester><ModulePage moduleKey="vendors" /></RoleGuard>}
+        />
+        <Route
+          path="purchase-orders"
+          element={<RoleGuard modules={['purchase_orders']} disallowPureRequester><ModulePage moduleKey="purchase-orders" /></RoleGuard>}
+        />
+        <Route
+          path="receiving"
+          element={<RoleGuard modules={['receiving']} disallowPureRequester><ModulePage moduleKey="receiving" /></RoleGuard>}
+        />
+        <Route
+          path="invoices"
+          element={<RoleGuard modules={['invoices', 'payments']} disallowPureRequester><ModulePage moduleKey="invoices" /></RoleGuard>}
+        />
+        <Route
+          path="assets"
+          element={<RoleGuard modules={['assets', 'assets_view']} disallowPureRequester><ModulePage moduleKey="assets" /></RoleGuard>}
+        />
+        <Route
+          path="planning"
+          element={<RoleGuard modules={['annual_planning']} disallowPureRequester><ModulePage moduleKey="planning" /></RoleGuard>}
+        />
+        <Route
+          path="contracts"
+          element={<RoleGuard modules={['contracts']} disallowPureRequester><ModulePage moduleKey="contracts" /></RoleGuard>}
+        />
+        <Route
+          path="approvals"
+          element={<RoleGuard modules={['approvals']} disallowPureRequester><ApprovalsPage /></RoleGuard>}
+        />
+        <Route
+          path="reports"
+          element={<RoleGuard modules={['reports']} disallowPureRequester><ReportsPage /></RoleGuard>}
+        />
+        <Route
+          path="governance"
+          element={<RoleGuard modules={['audit']} disallowPureRequester><ModulePage moduleKey="governance" /></RoleGuard>}
+        />
+        <Route
+          path="users"
+          element={<RoleGuard modules={['users']} disallowPureRequester><ModulePage moduleKey="users" /></RoleGuard>}
+        />
+        <Route
+          path="settings"
+          element={<RoleGuard modules={['settings']} disallowPureRequester><ModulePage moduleKey="settings" /></RoleGuard>}
+        />
       </Route>
       <Route path="*" element={<Navigate to={user ? '/' : '/login'} replace />} />
     </Routes>

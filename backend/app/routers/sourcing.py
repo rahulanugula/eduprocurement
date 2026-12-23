@@ -9,6 +9,7 @@ from app.core.security import (
     check_conflict_of_interest,
     enforce_segregation_of_duties,
     get_current_user,
+    require_phase1_pr_enabled,
     require_roles,
 )
 
@@ -106,6 +107,7 @@ async def create_rfq(
         require_roles(["Procurement Officer", "Contract Manager", "Management/Admin", "System Administrator"])
     ),
 ):
+    require_phase1_pr_enabled()
     if not payload.pr_ids or not payload.invited_vendor_ids:
         raise HTTPException(status_code=400, detail="Select at least one approved PR and one vendor")
 

@@ -1,27 +1,49 @@
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
-import math
-from datetime import date
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel
 
 from app.core.audit import create_notification, log_audit, next_sequence_code, utc_now_iso
-from app.core.database import get_db
+from app.core.config import settings
+from app.core.database import get_db, transactional
 from app.core.security import (
-    enforce_segregation_of_duties, get_current_user, require_roles,
-    get_effective_roles, require_requirement_scope,
+    enforce_segregation_of_duties,
+    get_current_user,
+    get_effective_roles,
+    get_user_assigned_departments,
+    is_pure_requester,
+    require_requirement_scope,
+    require_roles,
 )
-from app.routers.inventory import post_stock_ledger
+from app.core.validation import (
+    check_idempotency,
+    dec,
+    dec_num,
+    parse_quantity,
+    resolve_uom,
+    save_idempotency,
+    validate_meaningful_text,
+    validate_required_by_date,
+)
+from app.routers.admin import validate_requirement_attachments
+from app.routers.inventory import (
+    authorized_store_ids,
+    compute_store_available,
+    post_stock_ledger,
+    require_store_access,
+)
 
 router = APIRouter(prefix="/api/requirements", tags=["Requirements & Stock Check"])
 
 
 class RequirementLineCreate(BaseModel):
+    id: Optional[str] = None
     item_id: Optional[str] = None
-    item_name: str
+    item_name: str = ""
     category: Optional[str] = None
     item_type: Optional[str] = None
     description: str = ""
-    quantity: float
+    quantity: Any = 0
     unit_of_measurement: Optional[str] = None
 
 
@@ -29,13 +51,13 @@ class RequirementCreate(BaseModel):
     item_id: Optional[str] = None
     item_name: str = ""
     category: str = ""
-    item_type: str = "Consumable"  # Consumable, Returnable, Capital Asset, Service
+    item_type: str = "Consumable"
     description: str = ""
-    quantity: float = 0
+    quantity: Any = 0
     unit_of_measurement: str = "Nos"
     purpose: str = ""
     required_by_date: str = ""
-    priority: str = "Normal"  # Low, Normal, High, Urgent, Emergency
+    priority: str = "Normal"
     estimated_unit_cost: Optional[float] = 0.0
     department_id: Optional[str] = None
     department_name: Optional[str] = None
@@ -45,22 +67,60 @@ class RequirementCreate(BaseModel):
     unplanned_reason: Optional[str] = ""
     attachments: Optional[List[Dict[str, Any]]] = None
     submit_immediately: bool = True
+    expected_revision: Optional[int] = None
+    idempotency_key: Optional[str] = None
     lines: Optional[List[RequirementLineCreate]] = None
 
 
 class RequirementReview(BaseModel):
     decision: str  # Approve, Reject, Return, Cancel
+    reason: str = ""
+    expected_revision: Optional[int] = None
+
+
+class RequirementCancel(BaseModel):
     reason: str
+    expected_revision: Optional[int] = None
+
+
+class ShortCloseRequest(BaseModel):
+    line_id: Optional[str] = None
+    quantity: Optional[Any] = None
+    reason: str
+    expected_revision: Optional[int] = None
 
 
 class StockCheckAction(BaseModel):
     store_id: str
+    line_id: Optional[str] = None
     action: str = "issue"  # issue, reserve, propose_substitute
-    issue_qty: Optional[float] = None
+    issue_qty: Any = None
     substitute_item_id: Optional[str] = None
     is_returnable: bool = False
     expected_return_date: Optional[str] = None
+    handover_condition: str = "Good"
+    alternate_recipient_id: Optional[str] = None
+    alternate_recipient_auth_note: Optional[str] = ""
     remarks: Optional[str] = ""
+    idempotency_key: Optional[str] = None
+
+
+class IssueReservedRequest(BaseModel):
+    line_id: Optional[str] = None
+    issue_qty: Any = None
+    expected_return_date: Optional[str] = None
+    handover_condition: str = "Good"
+    alternate_recipient_id: Optional[str] = None
+    alternate_recipient_auth_note: Optional[str] = ""
+    remarks: Optional[str] = ""
+    idempotency_key: Optional[str] = None
+
+
+class ReleaseReservationRequest(BaseModel):
+    line_id: Optional[str] = None
+    quantity: Any = None
+    reason: str
+    idempotency_key: Optional[str] = None
 
 
 class SubstituteDecision(BaseModel):
@@ -69,10 +129,474 @@ class SubstituteDecision(BaseModel):
 
 
 class ReceiptReport(BaseModel):
-    received_qty: float
-    condition: str = "Good"
+    received_qty: Any
+    accepted_qty: Any = None
+    condition: str = "Good"  # Good, Damaged, Wrong Item
     discrepancy_type: Optional[str] = None
     remarks: str = ""
+    idempotency_key: Optional[str] = None
+
+
+class DiscrepancyReview(BaseModel):
+    action: str  # request_reconfirmation, resolve_found_delivered, resolve_corrective_reversal, keep_open
+    remarks: str
+    quantity: Any = None
+    evidence_ref: Optional[str] = ""
+
+
+def _get_requirement_line(requirement: Dict[str, Any], line_id: Optional[str]) -> Dict[str, Any]:
+    lines = requirement.get("lines") or []
+    if not lines:
+        if line_id:
+            raise HTTPException(status_code=404, detail="Requirement line not found")
+        return requirement
+    if len(lines) > 1 and not line_id:
+        raise HTTPException(status_code=400, detail="Select a requirement line for this action")
+    line = next((row for row in lines if row.get("id") == line_id), None) if line_id else lines[0]
+    if not line:
+        raise HTTPException(status_code=404, detail="Requirement line not found")
+    return line
+
+
+def _replace_requirement_line(requirement: Dict[str, Any], line_id: str, changes: Dict[str, Any]) -> List[Dict[str, Any]]:
+    updated = []
+    for row in requirement.get("lines") or []:
+        item = dict(row)
+        if item.get("id") == line_id:
+            item.update(changes)
+        updated.append(item)
+    return updated
+
+
+def _line_header_totals(lines: List[Dict[str, Any]]) -> Dict[str, float]:
+    return {
+        "quantity": dec_num(sum((dec(l.get("quantity", 0)) for l in lines), Decimal("0")), 3),
+        "approved_qty": dec_num(sum((dec(l.get("approved_qty", l.get("quantity", 0))) for l in lines), Decimal("0")), 3),
+        "issued_qty": dec_num(sum((dec(l.get("issued_qty", 0)) for l in lines), Decimal("0")), 3),
+        "reserved_qty": dec_num(sum((dec(l.get("reserved_qty", 0)) for l in lines), Decimal("0")), 3),
+        "short_closed_qty": dec_num(sum((dec(l.get("short_closed_qty", 0)) for l in lines), Decimal("0")), 3),
+        "acknowledged_qty": dec_num(sum((dec(l.get("acknowledged_qty", 0)) for l in lines), Decimal("0")), 3),
+        "pending_ack_qty": dec_num(sum((dec(l.get("pending_ack_qty", 0)) for l in lines), Decimal("0")), 3),
+        "disputed_qty": dec_num(sum((dec(l.get("disputed_qty", 0)) for l in lines), Decimal("0")), 3),
+        "outstanding_qty": dec_num(sum((dec(l.get("outstanding_qty", l.get("quantity", 0))) for l in lines), Decimal("0")), 3),
+    }
+
+
+def _derive_line_status(line: Dict[str, Any]) -> str:
+    if line.get("item_type") == "Service":
+        return "External / Service Pending"
+    if not line.get("item_id") and line.get("classification_status") == "Pending Review":
+        return "Pending Classification"
+    outstanding = dec(line.get("outstanding_qty", line.get("quantity", 0)))
+    reserved = dec(line.get("reserved_qty", 0))
+    issued = dec(line.get("issued_qty", 0))
+    short_closed = dec(line.get("short_closed_qty", 0))
+    pending_ack = dec(line.get("pending_ack_qty", 0))
+    disputed = dec(line.get("disputed_qty", 0))
+    approved = dec(line.get("approved_qty", line.get("quantity", 0)))
+
+    if disputed > 0:
+        return "Receipt Discrepancy - Under Review"
+    if outstanding == 0 and reserved == 0 and pending_ack == 0 and disputed == 0:
+        if approved > 0 and issued == 0 and short_closed >= approved:
+            return "Cancelled"
+        return "Fulfilled"
+    if outstanding == 0 and pending_ack > 0:
+        return "Issued - Awaiting Acknowledgement"
+    if outstanding == 0 and reserved > 0:
+        return "Stock Reserved"
+    if issued > 0 or reserved > 0 or short_closed > 0:
+        return "Partially Fulfilled"
+    return line.get("status") or "Stock Check"
+
+
+def _header_status_from_lines(lines: List[Dict[str, Any]], current_status: str) -> str:
+    if not lines:
+        return current_status
+    statuses = [line.get("status") for line in lines]
+    if any(dec(line.get("disputed_qty", 0)) > 0 or line.get("receipt_status") == "Discrepancy - Under Review" for line in lines):
+        return "Receipt Discrepancy - Under Review"
+    if all(s == "Fulfilled" for s in statuses):
+        return "Fulfilled"
+    if all(s == "Cancelled" for s in statuses):
+        return "Cancelled"
+    if all(s == "Rejected" for s in statuses):
+        return "Rejected"
+    if all(dec(line.get("outstanding_qty", line.get("quantity", 0))) == 0 for line in lines):
+        if any(dec(line.get("pending_ack_qty", 0)) > 0 or line.get("status") == "Issued - Awaiting Acknowledgement" for line in lines):
+            return "Issued - Awaiting Acknowledgement"
+        if any(dec(line.get("reserved_qty", 0)) > 0 for line in lines):
+            return "Stock Reserved"
+        return "Fulfilled"
+    if any(
+        dec(line.get("issued_qty", 0)) > 0
+        or dec(line.get("reserved_qty", 0)) > 0
+        or dec(line.get("short_closed_qty", 0)) > 0
+        for line in lines
+    ):
+        return "Partially Fulfilled"
+    if all(s == "Pending Classification" for s in statuses):
+        return "Pending Classification"
+    if all(s == "External / Service Pending" for s in statuses):
+        return "External / Service Pending"
+    if all(s == "Pending Stock" for s in statuses):
+        return "Pending Stock"
+    if all(s == "Stock Check" for s in statuses):
+        return "Stock Check"
+    return "Partially Fulfilled"
+
+
+def _safe_requirement_response(document: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, Any]:
+    result = dict(document)
+    result.pop("_id", None)
+    if is_pure_requester(user):
+        for key in (
+            "estimated_unit_cost", "estimated_total_cost", "pr_ids",
+            "pr_linked_qty", "preferred_store_id", "reserved_store_id",
+        ):
+            result.pop(key, None)
+        if result.get("lines"):
+            restricted_line_fields = {
+                "reserved_store_id", "preferred_store_id", "store_id",
+                "store_balances", "estimated_unit_cost", "estimated_total_cost",
+            }
+            result["lines"] = [
+                {key: value for key, value in line.items() if key not in restricted_line_fields}
+                for line in result["lines"]
+            ]
+        proposal = result.get("substitute_proposal")
+        if proposal:
+            result["substitute_proposal"] = {
+                key: value for key, value in proposal.items()
+                if key not in {"store_id", "available_qty"}
+            }
+        if result.get("timeline"):
+            safe_timeline = []
+            for entry in result["timeline"]:
+                safe_entry = dict(entry)
+                note = str(safe_entry.get("note", ""))
+                if "STR-" in note:
+                    safe_entry["note"] = "Store stock action recorded."
+                safe_timeline.append(safe_entry)
+            result["timeline"] = safe_timeline
+    return result
+
+
+async def _require_requirement_access(db: Any, user: Dict[str, Any], requirement: Dict[str, Any]) -> None:
+    require_requirement_scope(user, requirement)
+    roles = set(get_effective_roles(user))
+    if "Store Manager" not in roles or roles.intersection({"System Administrator", "Management/Admin", "Principal", "Department Head (HOD)"}):
+        return
+    if user.get("id") == requirement.get("requester_id"):
+        return
+    scope = await authorized_store_ids(db, user)
+    if scope is None:
+        return
+    if not scope:
+        raise HTTPException(status_code=404, detail="Requirement not found")
+    linked_stores = {requirement.get("preferred_store_id"), requirement.get("reserved_store_id")}
+    line_item_ids = set()
+    for line in requirement.get("lines") or []:
+        linked_stores.add(line.get("reserved_store_id"))
+        if line.get("item_id"):
+            line_item_ids.add(line["item_id"])
+    if linked_stores.intersection(scope):
+        return
+    if requirement.get("item_id"):
+        line_item_ids.add(requirement["item_id"])
+    if not line_item_ids:
+        return
+    for item_id in line_item_ids:
+        item = await db["inventory_items"].find_one({"id": item_id})
+        if item and set((item.get("store_balances") or {}).keys()).intersection(scope):
+            return
+    raise HTTPException(status_code=404, detail="Requirement not found")
+
+
+def _require_requirement_reader(user: Dict[str, Any]) -> None:
+    roles = set(get_effective_roles(user))
+    if not roles.intersection({"Requester", "Department Head (HOD)", "Store Manager", "Principal", "Management/Admin", "System Administrator"}):
+        raise HTTPException(status_code=403, detail="Requirement access is restricted to assigned roles")
+
+
+def _check_expected_revision(req: Dict[str, Any], expected_revision: Optional[int]) -> None:
+    if expected_revision is None:
+        return
+    current = int(req.get("revision", 1))
+    if current != expected_revision:
+        raise HTTPException(
+            status_code=409,
+            detail=f"This requirement was updated by another session (current revision {current}, expected {expected_revision}). Refresh and try again.",
+        )
+
+
+def _line_routing_after_approval(line: Dict[str, Any]) -> str:
+    if line.get("item_type") == "Service":
+        return "External / Service Pending"
+    if not line.get("item_id") or line.get("item_type") == "Unclassified" or line.get("classification_status") == "Pending Review":
+        return "Pending Classification"
+    return "Stock Check"
+
+
+async def _sync_requirement_receipt_state(db: Any, req_id: str, now: str) -> Dict[str, Any]:
+    """Recompute per-line and header K/P/D/I/O quantities strictly from stock_issues."""
+    req = await db["requirements"].find_one({"id": req_id})
+    issues = await db["stock_issues"].find({"reference_type": "Requirement", "reference_id": req_id}).to_list(500)
+    lines = list(req.get("lines") or [])
+    if lines:
+        new_lines = []
+        for line in lines:
+            l_copy = dict(line)
+            l_id = l_copy.get("id")
+            l_issues = [i for i in issues if i.get("requirement_line_id") == l_id]
+            if l_issues:
+                ack_qty = sum((dec(i.get("acknowledged_qty", 0)) for i in l_issues), Decimal("0"))
+                pend_qty = sum((dec(i.get("pending_ack_qty", 0)) for i in l_issues), Decimal("0"))
+                disp_qty = sum((dec(i.get("disputed_qty", 0)) for i in l_issues), Decimal("0"))
+                eff_iss = sum((dec(i.get("effective_issued_qty", i.get("quantity", 0))) for i in l_issues), Decimal("0"))
+                l_copy["acknowledged_qty"] = dec_num(ack_qty, 3)
+                l_copy["pending_ack_qty"] = dec_num(pend_qty, 3)
+                l_copy["disputed_qty"] = dec_num(disp_qty, 3)
+                l_copy["issued_qty"] = dec_num(eff_iss, 3)
+                approved = dec(l_copy.get("approved_qty", l_copy.get("quantity", 0)))
+                short_closed = dec(l_copy.get("short_closed_qty", 0))
+                l_copy["outstanding_qty"] = dec_num(max(Decimal("0"), approved - eff_iss - short_closed), 3)
+                if disp_qty > 0:
+                    l_copy["receipt_status"] = "Discrepancy - Under Review"
+                elif pend_qty > 0 and ack_qty > 0:
+                    l_copy["receipt_status"] = "Partially Acknowledged"
+                elif pend_qty > 0:
+                    l_copy["receipt_status"] = "Awaiting Acknowledgement"
+                elif eff_iss > 0 and ack_qty >= eff_iss:
+                    l_copy["receipt_status"] = "Acknowledged"
+                l_copy["status"] = _derive_line_status(l_copy)
+            new_lines.append(l_copy)
+        totals = _line_header_totals(new_lines)
+        header_status = _header_status_from_lines(new_lines, req["status"])
+        all_disp = any(dec(l.get("disputed_qty", 0)) > 0 for l in new_lines)
+        all_pend = any(dec(l.get("pending_ack_qty", 0)) > 0 for l in new_lines)
+        hdr_receipt = (
+            "Discrepancy - Under Review" if all_disp
+            else ("Awaiting Acknowledgement" if all_pend else ("Acknowledged" if totals["acknowledged_qty"] > 0 else req.get("receipt_status", "Not Applicable")))
+        )
+        await db["requirements"].update_one(
+            {"id": req_id},
+            {"$set": {**totals, "lines": new_lines, "status": header_status, "receipt_status": hdr_receipt, "updated_at": now}},
+        )
+    else:
+        ack_qty = sum((dec(i.get("acknowledged_qty", 0)) for i in issues), Decimal("0"))
+        pend_qty = sum((dec(i.get("pending_ack_qty", 0)) for i in issues), Decimal("0"))
+        disp_qty = sum((dec(i.get("disputed_qty", 0)) for i in issues), Decimal("0"))
+        eff_iss = sum((dec(i.get("effective_issued_qty", i.get("quantity", 0))) for i in issues), Decimal("0"))
+        approved = dec(req.get("approved_qty", req.get("quantity", 0)))
+        short_closed = dec(req.get("short_closed_qty", 0))
+        outstanding = max(Decimal("0"), approved - eff_iss - short_closed)
+        hdr_receipt = (
+            "Discrepancy - Under Review" if disp_qty > 0
+            else ("Awaiting Acknowledgement" if pend_qty > 0 else ("Acknowledged" if eff_iss > 0 and ack_qty >= eff_iss else "Not Applicable"))
+        )
+        new_status = req["status"]
+        if disp_qty > 0:
+            new_status = "Receipt Discrepancy - Under Review"
+        elif outstanding == 0 and dec(req.get("reserved_qty", 0)) == 0 and pend_qty == 0 and disp_qty == 0:
+            new_status = "Fulfilled"
+        elif outstanding == 0 and pend_qty > 0:
+            new_status = "Issued - Awaiting Acknowledgement"
+        await db["requirements"].update_one(
+            {"id": req_id},
+            {"$set": {
+                "issued_qty": dec_num(eff_iss, 3),
+                "acknowledged_qty": dec_num(ack_qty, 3),
+                "pending_ack_qty": dec_num(pend_qty, 3),
+                "disputed_qty": dec_num(disp_qty, 3),
+                "outstanding_qty": dec_num(outstanding, 3),
+                "receipt_status": hdr_receipt,
+                "status": new_status,
+                "updated_at": now,
+            }},
+        )
+    return await db["requirements"].find_one({"id": req_id})
+
+
+async def _post_internal_issue(
+    db: Any,
+    *,
+    req: Dict[str, Any],
+    line: Dict[str, Any],
+    item: Dict[str, Any],
+    store_id: str,
+    qty: Decimal,
+    consume_reserved: Decimal,
+    actor: Dict[str, Any],
+    handover_condition: str,
+    expected_return_date: Optional[str],
+    alternate_recipient_id: Optional[str],
+    alternate_recipient_auth_note: Optional[str],
+    remarks: str,
+) -> Dict[str, Any]:
+    """Single transactional issuance service used by BOTH direct issue and reserved handover."""
+    req_id = req["id"]
+    uom_code = resolve_uom(line.get("unit_of_measurement", item.get("unit_of_measurement", "Nos")))["code"]
+    if handover_condition not in {"Good", "Fair"}:
+        raise HTTPException(status_code=400, detail="Handover condition must be Good or Fair")
+
+    alt_user = None
+    if alternate_recipient_id:
+        alt_user = await db["users"].find_one({"id": alternate_recipient_id, "is_active": {"$ne": False}})
+        if not alt_user:
+            raise HTTPException(status_code=404, detail="Authorized alternate recipient not found")
+        if alt_user["id"] == actor["id"]:
+            raise HTTPException(status_code=403, detail="Issuer cannot be designated as the alternate recipient")
+        validate_meaningful_text(
+            alternate_recipient_auth_note, "Alternate recipient authorization note", required=True, max_length=500,
+        )
+
+    issue_id = await next_sequence_code("ISS", include_year=True, pad=5)
+    extra: Dict[str, Any] = {
+        "issue_id": issue_id,
+        "department_name": req["department_name"],
+        "issued_to_name": req["requester_name"],
+        "requirement_line_id": line.get("id"),
+    }
+    if consume_reserved > Decimal("0"):
+        extra["consume_reserved"] = dec_num(consume_reserved, 3)
+
+    await post_stock_ledger(
+        item_id=item["id"],
+        store_id=store_id,
+        txn_type="STOCK_OUT",
+        qty_delta=-qty,
+        actor=actor,
+        reference_type="Requirement",
+        reference_id=req_id,
+        remarks=f"Internal issue {issue_id} for {req_id} ({line.get('id', '')}): {remarks}",
+        extra=extra,
+    )
+
+    qty_num = dec_num(qty, 3)
+    is_ret = line.get("item_type", req.get("item_type")) == "Returnable"
+    now = utc_now_iso()
+    issue_doc = {
+        "id": issue_id,
+        "issue_number": issue_id,
+        "item_id": item["id"],
+        "item_name": item["name"],
+        "store_id": store_id,
+        "unit_of_measurement": uom_code,
+        "quantity": qty_num,
+        "effective_issued_qty": qty_num,
+        "returned_qty": 0.0,
+        "is_returnable": is_ret,
+        "expected_return_date": expected_return_date if is_ret else None,
+        "handover_condition": handover_condition,
+        "department_name": req["department_name"],
+        "issued_to_name": req["requester_name"],
+        "issued_to_id": req.get("requester_id"),
+        "alternate_recipient_id": alt_user["id"] if alt_user else None,
+        "alternate_recipient_name": alt_user["full_name"] if alt_user else None,
+        "alternate_recipient_auth_note": (alternate_recipient_auth_note or "").strip() if alt_user else "",
+        "reference_type": "Requirement",
+        "reference_id": req_id,
+        "requirement_line_id": line.get("id"),
+        "status": "Pending Return" if is_ret else "Issued",
+        "receipt_status": "Awaiting Acknowledgement",
+        "acknowledged_qty": 0.0,
+        "pending_ack_qty": qty_num,
+        "disputed_qty": 0.0,
+        "issued_by": actor["full_name"],
+        "issued_by_id": actor["id"],
+        "issued_at": now,
+        "from_reservation": consume_reserved > Decimal("0"),
+        "version": 1,
+    }
+    await db["stock_issues"].insert_one(issue_doc)
+
+    new_issued = dec(line.get("issued_qty", req.get("issued_qty", 0))) + qty
+    new_reserved = max(Decimal("0"), dec(line.get("reserved_qty", req.get("reserved_qty", 0))) - consume_reserved)
+    new_pending_ack = dec(line.get("pending_ack_qty", req.get("pending_ack_qty", 0))) + qty
+    approved_qty = dec(line.get("approved_qty", line.get("quantity", 0)))
+    short_closed = dec(line.get("short_closed_qty", 0))
+    new_outstanding = max(Decimal("0"), approved_qty - new_issued - short_closed)
+
+    push_ops: Dict[str, Any] = {
+        "issue_ids": issue_id,
+        "timeline": {
+            "status": "Issued - Awaiting Acknowledgement" if new_outstanding == 0 else "Partially Fulfilled",
+            "actor": actor["full_name"],
+            "timestamp": now,
+            "note": f"Handed over {qty_num} {uom_code} ({issue_id}) from {store_id}. Unissued demand remaining: {dec_num(new_outstanding, 3)}.",
+        },
+    }
+    if alt_user:
+        await db["requirements"].update_one(
+            {"id": req_id},
+            {"$addToSet": {"designated_recipient_ids": alt_user["id"]}},
+        )
+
+    if req.get("lines"):
+        updated_line_fields = {
+            "issued_qty": dec_num(new_issued, 3),
+            "reserved_qty": dec_num(new_reserved, 3),
+            "pending_ack_qty": dec_num(new_pending_ack, 3),
+            "outstanding_qty": dec_num(new_outstanding, 3),
+            "receipt_status": "Awaiting Acknowledgement",
+        }
+        line_snapshot = {**line, **updated_line_fields}
+        updated_line_fields["status"] = _derive_line_status(line_snapshot)
+        updated_lines = _replace_requirement_line(req, line["id"], updated_line_fields)
+        totals = _line_header_totals(updated_lines)
+        new_status = _header_status_from_lines(updated_lines, req["status"])
+        await db["requirements"].update_one(
+            {"id": req_id},
+            {
+                "$set": {
+                    **totals,
+                    "lines": updated_lines,
+                    "status": new_status,
+                    "receipt_status": "Awaiting Acknowledgement" if new_status != "Receipt Discrepancy - Under Review" else "Discrepancy - Under Review",
+                    "updated_at": now,
+                },
+                "$push": push_ops,
+            },
+        )
+    else:
+        new_status = "Issued - Awaiting Acknowledgement" if new_outstanding == 0 else "Partially Fulfilled"
+        await db["requirements"].update_one(
+            {"id": req_id},
+            {
+                "$set": {
+                    "item_id": item["id"],
+                    "issued_qty": dec_num(new_issued, 3),
+                    "reserved_qty": dec_num(new_reserved, 3),
+                    "pending_ack_qty": dec_num(new_pending_ack, 3),
+                    "outstanding_qty": dec_num(new_outstanding, 3),
+                    "receipt_status": "Awaiting Acknowledgement",
+                    "status": new_status,
+                    "updated_at": now,
+                },
+                "$push": push_ops,
+            },
+        )
+
+    await log_audit(
+        actor, "STOCK_ISSUED_FOR_REQ", "Requirements", "Requirement", req_id,
+        new_value={"issue_id": issue_id, "issued_qty": qty_num, "outstanding_qty": dec_num(new_outstanding, 3), "from_reservation": consume_reserved > Decimal("0")},
+        reason=remarks,
+    )
+    recipient_targets = [req["requester_id"]]
+    if alt_user:
+        recipient_targets.append(alt_user["id"])
+    await create_notification(
+        title=f"Confirm Receipt: {req_id} ({issue_id})",
+        message=f"{qty_num} {uom_code} of {item['name']} has been handed over. Please confirm physical receipt.",
+        category="Receipt",
+        severity="info",
+        target_user_ids=list(dict.fromkeys(recipient_targets)),
+        entity_type="StockIssue",
+        entity_id=issue_id,
+        action_url="/requirements?receipt=pending",
+    )
+    return issue_doc
 
 
 @router.get("")
@@ -83,6 +607,7 @@ async def list_requirements(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     db = get_db()
+    _require_requirement_reader(current_user)
     filt: Dict[str, Any] = {}
     if status:
         filt["status"] = status
@@ -90,87 +615,158 @@ async def list_requirements(
         filt["department_id"] = department_id
     if for_procurement_only:
         filt["status"] = {"$in": ["Partially Fulfilled", "Procurement Required"]}
-    roles = set(get_effective_roles(current_user))
-    if "Requester" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal"}):
-        filt["requester_id"] = current_user["id"]
-    elif "Department Head (HOD)" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal"}):
-        dept_ids = list(set(current_user.get("department_ids") or []) | ({current_user["department_id"]} if current_user.get("department_id") else set()))
-        filt["department_id"] = {"$in": dept_ids}
-    elif "Store Manager" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal"}):
-        filt["status"] = {"$in": ["Approved", "Stock Check", "Stock Reserved", "Partially Fulfilled", "Pending Stock", "Issued - Awaiting Acknowledgement", "Receipt Discrepancy - Under Review"]}
+
     docs = await db["requirements"].find(filt).sort("created_at", -1).to_list(500)
-    for d in docs:
-        d.pop("_id", None)
-    return docs
+    roles = set(get_effective_roles(current_user))
+    scoped_docs = []
+    for document in docs:
+        try:
+            await _require_requirement_access(db, current_user, document)
+            scoped_docs.append(document)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+    return [_safe_requirement_response(d, current_user) for d in scoped_docs]
 
 
 @router.get("/{req_id}")
 async def get_requirement(req_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
     db = get_db()
+    _require_requirement_reader(current_user)
     doc = await db["requirements"].find_one({"id": req_id})
     if not doc:
         raise HTTPException(status_code=404, detail="Requirement not found")
-    require_requirement_scope(current_user, doc)
-    doc.pop("_id", None)
-    return doc
+    await _require_requirement_access(db, current_user, doc)
+    return _safe_requirement_response(doc, current_user)
+
+
+async def _build_canonical_lines(
+    db: Any,
+    requested_lines: List[RequirementLineCreate],
+    current_user: Dict[str, Any],
+    *,
+    req_id_prefix: str,
+    existing_lines: Optional[List[Dict[str, Any]]] = None,
+    initial_status: str = "Draft",
+    start_seq: int = 1,
+) -> tuple[List[Dict[str, Any]], int]:
+    if not requested_lines:
+        raise HTTPException(status_code=400, detail="A requirement must contain at least one line")
+    if len(requested_lines) > settings.MAX_REQUIREMENT_LINES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A requirement cannot exceed {settings.MAX_REQUIREMENT_LINES} lines",
+        )
+    existing_by_id = {row.get("id"): row for row in (existing_lines or []) if row.get("id")}
+    pure_req = is_pure_requester(current_user)
+    canonical_lines: List[Dict[str, Any]] = []
+    next_seq = start_seq
+
+    for index, line in enumerate(requested_lines, 1):
+        item = None
+        if line.item_id:
+            item = await db["inventory_items"].find_one({"id": line.item_id, "is_active": {"$ne": False}})
+            if not item:
+                raise HTTPException(status_code=400, detail=f"Line {index}: selected catalogue item '{line.item_id}' is unavailable")
+            uom_entry = resolve_uom(item.get("unit_of_measurement", "Nos"))
+            name = item.get("name", "").strip()
+            category = item.get("category", "Unclassified")
+            item_type = item.get("item_type", "Consumable")
+            classification_status = "Confirmed"
+        else:
+            name = validate_meaningful_text(line.item_name, f"Line {index} item description", required=True, max_length=200)
+            uom_entry = resolve_uom(line.unit_of_measurement or "Nos")
+            category = "Unclassified" if pure_req else validate_meaningful_text(line.category or "Unclassified", f"Line {index} category", required=True, max_length=100)
+            item_type = "Unclassified" if pure_req else validate_meaningful_text(line.item_type or "Unclassified", f"Line {index} type", required=True, max_length=60)
+            classification_status = "Pending Review"
+
+        qty = parse_quantity(line.quantity, uom_entry["code"], field_label=f"Line {index} quantity")
+        desc = validate_meaningful_text(line.description, f"Line {index} specification", required=False, max_length=2000, multiline=True)
+
+        # Preserve stable immutable line ID on edit/delete
+        if line.id and line.id in existing_by_id:
+            stable_id = line.id
+        else:
+            stable_id = f"{req_id_prefix}-L{next_seq:03d}"
+            next_seq += 1
+
+        qty_num = dec_num(qty, 3)
+        canonical_lines.append({
+            "id": stable_id,
+            "line_number": index,
+            "item_id": item.get("id") if item else None,
+            "item_name": name,
+            "category": category,
+            "item_type": item_type,
+            "description": desc,
+            "quantity": qty_num,
+            "approved_qty": 0.0,
+            "unit_of_measurement": uom_entry["code"],
+            "status": initial_status,
+            "issued_qty": 0.0,
+            "reserved_qty": 0.0,
+            "short_closed_qty": 0.0,
+            "acknowledged_qty": 0.0,
+            "pending_ack_qty": 0.0,
+            "disputed_qty": 0.0,
+            "outstanding_qty": qty_num,
+            "classification_status": classification_status,
+            "version": 1,
+        })
+    return canonical_lines, next_seq
 
 
 @router.post("")
+@transactional
 async def create_requirement(
     payload: RequirementCreate,
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     db = get_db()
-    requested_lines = payload.lines or [RequirementLineCreate(
+    idem_key = x_idempotency_key or payload.idempotency_key
+    cached = await check_idempotency(
+        db, actor_id=current_user["id"], action="create_requirement",
+        resource_id="new", idempotency_key=idem_key, payload=payload.model_dump(),
+    )
+    if cached is not None:
+        return cached
+
+    if payload.priority not in {"Low", "Normal", "High", "Urgent", "Emergency"}:
+        raise HTTPException(status_code=400, detail="Priority is invalid")
+    if payload.submit_immediately:
+        validate_required_by_date(payload.required_by_date)
+    elif payload.required_by_date:
+        validate_required_by_date(payload.required_by_date)
+
+    purpose = validate_meaningful_text(payload.purpose, "Purpose", required=False, max_length=1000)
+    requested_lines = payload.lines if payload.lines is not None else [RequirementLineCreate(
         item_id=payload.item_id, item_name=payload.item_name, category=payload.category,
         item_type=payload.item_type, description=payload.description,
         quantity=payload.quantity, unit_of_measurement=payload.unit_of_measurement,
     )]
-    if not requested_lines or len(requested_lines) > 50:
-        raise HTTPException(status_code=400, detail="A requirement must contain 1 to 50 lines")
-    if payload.submit_immediately:
-        try:
-            due = date.fromisoformat(payload.required_by_date)
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="A valid required-by date is required")
-        if due < date.today():
-            raise HTTPException(status_code=400, detail="A new requirement cannot be backdated")
-    canonical_lines = []
-    for index, line in enumerate(requested_lines, 1):
-        if not math.isfinite(line.quantity) or line.quantity <= 0:
-            raise HTTPException(status_code=400, detail=f"Line {index}: quantity must be finite and positive")
-        item = await db["inventory_items"].find_one({"id": line.item_id, "is_active": {"$ne": False}}) if line.item_id else None
-        if line.item_id and not item:
-            raise HTTPException(status_code=400, detail=f"Line {index}: selected catalogue item is unavailable")
-        name = (item.get("name") if item else line.item_name or "").strip()
-        uom = item.get("unit_of_measurement") if item else (line.unit_of_measurement or "").strip()
-        category = item.get("category") if item else (line.category or "Unclassified").strip()
-        item_type = item.get("item_type") if item else (line.item_type or "Unclassified").strip()
-        if not name or len(name) > 200 or not uom:
-            raise HTTPException(status_code=400, detail=f"Line {index}: item description and unit are required")
-        if uom.strip().casefold() in {"nos", "no", "pcs", "pc", "pieces", "number of items"} and not float(line.quantity).is_integer():
-            raise HTTPException(status_code=400, detail=f"Line {index}: count quantities must be whole numbers")
-        canonical_lines.append({
-            "id": f"pending-L{index:03d}",
-            "line_number": index, "item_id": item.get("id") if item else None,
-            "item_name": name, "category": category, "item_type": item_type,
-            "description": line.description, "quantity": float(line.quantity),
-            "unit_of_measurement": uom, "status": "Draft",
-            "issued_qty": 0.0, "reserved_qty": 0.0,
-        })
     req_id = await next_sequence_code("REQ", include_year=True, pad=5)
-    for line in canonical_lines:
-        line["id"] = f"{req_id}-L{line['line_number']:03d}"
-    roles = set(get_effective_roles(current_user))
-    dept_id = current_user.get("department_id", "DEP-GEN") if "Requester" in roles else (payload.department_id or current_user.get("department_id", "DEP-GEN"))
-    if "Requester" in roles and payload.department_id and payload.department_id != dept_id and payload.department_id not in (current_user.get("department_ids") or []):
-        raise HTTPException(status_code=403, detail="Department is not assigned to this requester")
-    dept_name = current_user.get("department_name", "General Administration") if "Requester" in roles else (payload.department_name or current_user.get("department_name", "General Administration"))
-    unit_cost = 0.0
-    total_cost = 0.0
-    first_line = canonical_lines[0]
-
     initial_status = "Submitted" if payload.submit_immediately else "Draft"
+    canonical_lines, next_line_seq = await _build_canonical_lines(
+        db, requested_lines, current_user,
+        req_id_prefix=req_id, initial_status=initial_status, start_seq=1,
+    )
+    await validate_requirement_attachments(db, payload.attachments or [], current_user)
+
+    assigned_depts = get_user_assigned_departments(current_user)
+    if is_pure_requester(current_user):
+        dept_id = payload.department_id if (payload.department_id and payload.department_id in assigned_depts) else current_user.get("department_id", "DEP-GEN")
+        if payload.department_id and payload.department_id not in assigned_depts:
+            raise HTTPException(status_code=403, detail="Department is not assigned to this requester")
+        dept_doc = await db["departments"].find_one({"id": dept_id})
+        dept_name = (dept_doc or {}).get("name") or current_user.get("department_name", "General Administration")
+    else:
+        dept_id = payload.department_id or current_user.get("department_id", "DEP-GEN")
+        dept_name = payload.department_name or current_user.get("department_name", "General Administration")
+
+    first_line = canonical_lines[0]
+    totals = _line_header_totals(canonical_lines)
+    now = utc_now_iso()
     doc = {
         "id": req_id,
         "requirement_number": req_id,
@@ -179,41 +775,43 @@ async def create_requirement(
         "department_id": dept_id,
         "department_name": dept_name,
         "lines": canonical_lines,
+        "next_line_seq": next_line_seq,
         "item_id": first_line["item_id"] or "",
         "item_name": first_line["item_name"],
         "category": first_line["category"],
         "item_type": first_line["item_type"],
         "description": first_line["description"],
-        "quantity": first_line["quantity"],
         "unit_of_measurement": first_line["unit_of_measurement"],
-        "purpose": payload.purpose,
+        **totals,
+        "purpose": purpose,
         "required_by_date": payload.required_by_date,
         "priority": payload.priority,
-        "estimated_unit_cost": unit_cost,
-        "estimated_total_cost": total_cost,
+        "estimated_unit_cost": 0.0,
+        "estimated_total_cost": 0.0,
         "preferred_store_id": payload.preferred_store_id or "STR-CENTRAL",
         "is_planned": payload.is_planned,
         "app_reference_id": payload.app_reference_id or "",
         "unplanned_reason": payload.unplanned_reason or "",
         "attachments": payload.attachments or [],
         "status": initial_status,
-        "issued_qty": 0.0,
-        "reserved_qty": 0.0,
-        "outstanding_qty": first_line["quantity"],
+        "receipt_status": "Not Applicable",
         "pr_linked_qty": 0.0,
         "pr_ids": [],
         "issue_ids": [],
+        "designated_recipient_ids": [],
         "substitute_proposal": None,
+        "revision": 1,
+        "revisions": [],
         "timeline": [
             {
                 "status": initial_status,
                 "actor": current_user["full_name"],
-                "timestamp": utc_now_iso(),
+                "timestamp": now,
                 "note": "Requirement raised" if initial_status == "Submitted" else "Saved as draft",
             }
         ],
-        "created_at": utc_now_iso(),
-        "updated_at": utc_now_iso(),
+        "created_at": now,
+        "updated_at": now,
     }
     await db["requirements"].insert_one(doc)
     await log_audit(current_user, "REQUIREMENT_CREATED", "Requirements", "Requirement", req_id, new_value=doc)
@@ -221,7 +819,7 @@ async def create_requirement(
     if initial_status == "Submitted":
         await create_notification(
             title=f"New Requirement Submitted: {req_id}",
-            message=f"{current_user['full_name']} ({dept_name}) requested {payload.quantity} {payload.unit_of_measurement} of {payload.item_name}.",
+            message=f"{current_user['full_name']} ({dept_name}) submitted {len(canonical_lines)} requirement line(s).",
             category="Requirements",
             severity="warning" if payload.priority in ("Urgent", "Emergency") else "info",
             target_roles=["Department Head (HOD)", "Principal", "Management/Admin"],
@@ -229,36 +827,139 @@ async def create_requirement(
             entity_id=req_id,
             action_url="/requirements",
         )
-    doc.pop("_id", None)
-    return doc
+    response = _safe_requirement_response(doc, current_user)
+    await save_idempotency(
+        db, actor_id=current_user["id"], action="create_requirement",
+        resource_id="new", idempotency_key=idem_key, payload=payload.model_dump(), response=response,
+    )
+    return response
 
 
-@router.put("/{req_id}/submit")
-async def submit_requirement(req_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+@router.put("/{req_id}")
+@transactional
+async def update_draft_requirement(
+    req_id: str,
+    payload: RequirementCreate,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
     db = get_db()
     req = await db["requirements"].find_one({"id": req_id})
     if not req:
         raise HTTPException(status_code=404, detail="Requirement not found")
-    require_requirement_scope(current_user, req)
+    await _require_requirement_access(db, current_user, req)
+    if req.get("requester_id") != current_user.get("id"):
+        raise HTTPException(status_code=403, detail="Only the requester can edit this requirement")
+    if req.get("status") not in {"Draft", "Returned for Modification"}:
+        raise HTTPException(status_code=409, detail="Only draft or returned requirements can be edited")
+    _check_expected_revision(req, payload.expected_revision)
+
+    validate_required_by_date(payload.required_by_date)
+    if payload.priority not in {"Low", "Normal", "High", "Urgent", "Emergency"}:
+        raise HTTPException(status_code=400, detail="Priority is invalid")
+    purpose = validate_meaningful_text(payload.purpose, "Purpose", required=False, max_length=1000)
+
+    requested_lines = payload.lines if payload.lines is not None else [RequirementLineCreate(
+        item_id=payload.item_id, item_name=payload.item_name, category=payload.category,
+        item_type=payload.item_type, description=payload.description,
+        quantity=payload.quantity, unit_of_measurement=payload.unit_of_measurement,
+    )]
+    existing_lines = req.get("lines") or []
+    start_seq = int(req.get("next_line_seq", len(existing_lines) + 1))
+    canonical_lines, next_line_seq = await _build_canonical_lines(
+        db, requested_lines, current_user,
+        req_id_prefix=req_id, existing_lines=existing_lines,
+        initial_status=req["status"], start_seq=start_seq,
+    )
+    await validate_requirement_attachments(db, payload.attachments or [], current_user, req.get("attachments") or [])
+
+    first_line = canonical_lines[0]
+    revision = int(req.get("revision", 1))
+    now = utc_now_iso()
+    previous_revision = {key: req.get(key) for key in (
+        "status", "department_id", "department_name", "lines", "item_id", "item_name",
+        "category", "item_type", "description", "quantity", "unit_of_measurement",
+        "purpose", "required_by_date", "priority", "attachments", "updated_at",
+    )}
+    previous_revision.update({"revision": revision, "captured_at": now, "captured_by_id": current_user["id"]})
+
+    totals = _line_header_totals(canonical_lines)
+    next_status = req["status"]
+    note = "Requirement revised" if next_status == "Draft" else "Returned requirement revised; ready to resubmit"
+    timeline_entry = {"status": next_status, "actor": current_user["full_name"], "timestamp": now, "note": note}
+    await db["requirements"].update_one({"id": req_id}, {
+        "$set": {
+            **totals,
+            "lines": canonical_lines,
+            "next_line_seq": next_line_seq,
+            "item_id": first_line["item_id"] or "",
+            "item_name": first_line["item_name"],
+            "category": first_line["category"],
+            "item_type": first_line["item_type"],
+            "description": first_line["description"],
+            "unit_of_measurement": first_line["unit_of_measurement"],
+            "purpose": purpose,
+            "required_by_date": payload.required_by_date,
+            "priority": payload.priority,
+            "attachments": payload.attachments or [],
+            "revision": revision + 1,
+            "updated_at": now,
+        },
+        "$push": {"revisions": previous_revision, "timeline": timeline_entry},
+    })
+    await log_audit(
+        current_user, "REQUIREMENT_UPDATED", "Requirements", "Requirement", req_id,
+        previous_value={"revision": revision, "status": req["status"]},
+        new_value={"revision": revision + 1, "status": next_status},
+    )
+    updated = await db["requirements"].find_one({"id": req_id})
+    return _safe_requirement_response(updated, current_user)
+
+
+@router.put("/{req_id}/submit")
+@transactional
+async def submit_requirement(
+    req_id: str,
+    expected_revision: Optional[int] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    db = get_db()
+    req = await db["requirements"].find_one({"id": req_id})
+    if not req:
+        raise HTTPException(status_code=404, detail="Requirement not found")
+    await _require_requirement_access(db, current_user, req)
     if req["status"] not in ("Draft", "Returned for Modification"):
         raise HTTPException(status_code=400, detail=f"Cannot submit requirement in '{req['status']}' status")
     if req["requester_id"] != current_user["id"] and not set(get_effective_roles(current_user)).intersection({"System Administrator", "Management/Admin"}):
         raise HTTPException(status_code=403, detail="Only the requester can submit this draft")
+    _check_expected_revision(req, expected_revision)
 
+    validate_required_by_date(req.get("required_by_date", ""))
+    lines = req.get("lines") or []
+    if not lines:
+        raise HTTPException(status_code=400, detail="Requirement must contain at least one line")
+    for line in lines:
+        if line.get("item_id"):
+            item = await db["inventory_items"].find_one({"id": line["item_id"], "is_active": {"$ne": False}})
+            if not item:
+                raise HTTPException(status_code=400, detail=f"Line {line.get('line_number', '?')}: catalogue item is no longer active")
+        parse_quantity(line.get("quantity", 0), line.get("unit_of_measurement", "Nos"), field_label=f"Line {line.get('line_number', '?')} quantity")
+
+    now = utc_now_iso()
     tl_entry = {
         "status": "Submitted",
         "actor": current_user["full_name"],
-        "timestamp": utc_now_iso(),
+        "timestamp": now,
         "note": "Submitted for HOD review",
     }
+    submitted_lines = [{**line, "status": "Submitted"} for line in lines]
     await db["requirements"].update_one(
         {"id": req_id},
-        {"$set": {"status": "Submitted", "updated_at": utc_now_iso()}, "$push": {"timeline": tl_entry}},
+        {"$set": {"status": "Submitted", "lines": submitted_lines, "updated_at": now}, "$push": {"timeline": tl_entry}},
     )
     await log_audit(current_user, "REQUIREMENT_SUBMITTED", "Requirements", "Requirement", req_id, previous_value=req["status"], new_value="Submitted")
     await create_notification(
         title=f"Requirement Awaiting Review: {req_id}",
-        message=f"{req['item_name']} ({req['quantity']} {req['unit_of_measurement']}) submitted for HOD approval.",
+        message=f"{len(submitted_lines)} line(s) submitted for HOD approval.",
         category="Requirements",
         severity="info",
         target_roles=["Department Head (HOD)", "Principal"],
@@ -267,11 +968,11 @@ async def submit_requirement(req_id: str, current_user: Dict[str, Any] = Depends
         action_url="/requirements",
     )
     updated = await db["requirements"].find_one({"id": req_id})
-    updated.pop("_id", None)
-    return updated
+    return _safe_requirement_response(updated, current_user)
 
 
 @router.put("/{req_id}/review")
+@transactional
 async def review_requirement(
     req_id: str,
     payload: RequirementReview,
@@ -284,57 +985,77 @@ async def review_requirement(
     if not req:
         raise HTTPException(status_code=404, detail="Requirement not found")
     require_requirement_scope(current_user, req)
-    reason = (payload.reason or "").strip()
-    if payload.decision in {"Reject", "Return", "Cancel"} and not reason:
-        raise HTTPException(status_code=400, detail="A reason is required for this decision")
+    _check_expected_revision(req, payload.expected_revision)
 
+    if payload.decision not in {"Approve", "Reject", "Return", "Cancel"}:
+        raise HTTPException(status_code=400, detail="Decision must be Approve, Reject, Return, or Cancel")
+    if req.get("status") not in {"Submitted", "Under Review"}:
+        raise HTTPException(status_code=409, detail=f"Requirement in status '{req['status']}' cannot be reviewed")
+
+    reason = validate_meaningful_text(
+        payload.reason,
+        "Decision reason",
+        required=payload.decision in {"Reject", "Return", "Cancel"},
+        max_length=1000,
+    )
     if payload.decision != "Cancel":
         await enforce_segregation_of_duties(current_user, req["requester_id"], payload.decision.lower(), "Requirement", req_id)
 
-    status_map = {
-        "Approve": "Stock Check",
-        "Reject": "Rejected",
-        "Return": "Returned for Modification",
-        "Cancel": "Cancelled",
-    }
-    if payload.decision not in status_map:
-        raise HTTPException(status_code=400, detail="Decision must be Approve, Reject, Return, or Cancel")
-
-    if payload.decision == "Approve" and req["status"] not in ("Submitted", "Under Review"):
-        raise HTTPException(status_code=400, detail=f"Requirement in status '{req['status']}' cannot be approved")
-
-    new_status = status_map[payload.decision]
-    tl_entries = []
+    now = utc_now_iso()
+    tl_entries: List[Dict[str, Any]] = []
     if payload.decision == "Approve":
+        raw_lines = req.get("lines") or []
+        updated_lines = []
+        for line_row in raw_lines:
+            l_copy = dict(line_row)
+            route_status = _line_routing_after_approval(l_copy)
+            l_copy["status"] = route_status
+            l_copy["approved_qty"] = l_copy.get("quantity", 0)
+            l_copy["outstanding_qty"] = l_copy.get("quantity", 0)
+            updated_lines.append(l_copy)
+
+        if updated_lines:
+            new_status = _header_status_from_lines(updated_lines, "Approved")
+            totals = _line_header_totals(updated_lines)
+        else:
+            new_status = _line_routing_after_approval(req)
+            totals = {"approved_qty": req.get("quantity", 0), "outstanding_qty": req.get("quantity", 0)}
+
         tl_entries.append({
             "status": "Approved",
             "actor": current_user["full_name"],
-            "timestamp": utc_now_iso(),
-                "note": f"HOD Approved: {reason}",
+            "timestamp": now,
+            "note": f"HOD Approved{': ' + reason if reason else ''}",
         })
-        tl_entries.append({
-            "status": "Stock Check",
-            "actor": "System Workflow",
-            "timestamp": utc_now_iso(),
-            "note": "Routed to Store Manager for mandatory Stock Check before any procurement.",
-        })
-    else:
         tl_entries.append({
             "status": new_status,
-            "actor": current_user["full_name"],
-            "timestamp": utc_now_iso(),
-            "note": reason,
+            "actor": "System Workflow",
+            "timestamp": now,
+            "note": (
+                "Routed to External / Service Pending (no stock action, no PR)."
+                if new_status == "External / Service Pending"
+                else ("Routed for classification review." if new_status == "Pending Classification" else "Routed for store availability review.")
+            ),
         })
+    else:
+        status_map = {"Reject": "Rejected", "Return": "Returned for Modification", "Cancel": "Cancelled"}
+        new_status = status_map[payload.decision]
+        updated_lines = [{**line_row, "status": new_status} for line_row in (req.get("lines") or [])]
+        totals = {}
+        tl_entries.append({"status": new_status, "actor": current_user["full_name"], "timestamp": now, "note": reason})
 
     await db["requirements"].update_one(
         {"id": req_id},
         {
             "$set": {
+                **totals,
                 "status": new_status,
                 "approved_by": current_user["full_name"] if payload.decision == "Approve" else req.get("approved_by"),
-                "approved_at": utc_now_iso() if payload.decision == "Approve" else req.get("approved_at"),
+                "approved_at": now if payload.decision == "Approve" else req.get("approved_at"),
                 "review_reason": reason,
-                "updated_at": utc_now_iso(),
+                "revision": int(req.get("revision", 1)) + 1,
+                "updated_at": now,
+                **({"lines": updated_lines} if updated_lines else {}),
             },
             "$push": {"timeline": {"$each": tl_entries}},
         },
@@ -344,20 +1065,22 @@ async def review_requirement(
         previous_value=req["status"], new_value=new_status, reason=reason,
     )
     if payload.decision == "Approve":
-        await create_notification(
-            title=f"Stock Check Required: {req_id}",
-            message=f"{req['item_name']} ({req['quantity']} {req['unit_of_measurement']}) approved. Check store inventory before purchasing.",
-            category="Inventory",
-            severity="info",
-            target_roles=["Store Manager"],
-            entity_type="Requirement",
-            entity_id=req_id,
-            action_url="/requirements",
-        )
+        has_stock_lines = any(l.get("status") == "Stock Check" for l in (updated_lines or [{"status": new_status}]))
+        if has_stock_lines:
+            await create_notification(
+                title=f"Stock Check Required: {req_id}",
+                message=f"Requirement {req_id} approved for store availability review.",
+                category="Inventory",
+                severity="info",
+                target_roles=["Store Manager"],
+                entity_type="Requirement",
+                entity_id=req_id,
+                action_url="/requirements",
+            )
     else:
         await create_notification(
             title=f"Requirement {new_status}: {req_id}",
-            message=f"Your requirement for {req['item_name']} was marked '{new_status}'. Reason: {reason}",
+            message=f"Your requirement {req_id} was marked '{new_status}'. Reason: {reason}",
             category="Requirements",
             severity="warning" if new_status == "Rejected" else "info",
             target_user_ids=[req["requester_id"]],
@@ -366,98 +1089,308 @@ async def review_requirement(
             action_url="/requirements",
         )
     updated = await db["requirements"].find_one({"id": req_id})
-    updated.pop("_id", None)
-    return updated
+    return _safe_requirement_response(updated, current_user)
 
 
-@router.get("/{req_id}/stock-availability")
-async def preview_stock_availability(req_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Inspect real-time stock across stores for a requirement without modifying stock."""
+@router.post("/{req_id}/cancel")
+@transactional
+async def cancel_requirement(
+    req_id: str,
+    payload: RequirementCancel,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Cancel an unissued requirement and atomically release any active reservations."""
+    db = get_db()
+    req = await db["requirements"].find_one({"id": req_id})
+    if not req:
+        raise HTTPException(status_code=404, detail="Requirement not found")
+    await _require_requirement_access(db, current_user, req)
+    _check_expected_revision(req, payload.expected_revision)
+
+    roles = set(get_effective_roles(current_user))
+    is_owner = req.get("requester_id") == current_user.get("id")
+    is_admin = bool(roles.intersection({"System Administrator", "Management/Admin", "Principal"}))
+    is_dept_hod = "Department Head (HOD)" in roles and req.get("department_id") in get_user_assigned_departments(current_user)
+    if not (is_owner or is_admin or is_dept_hod):
+        raise HTTPException(status_code=403, detail="You are not authorized to cancel this requirement")
+
+    if req.get("status") in {"Cancelled", "Rejected", "Closed"}:
+        raise HTTPException(status_code=409, detail=f"Requirement is already '{req['status']}'")
+    if dec(req.get("issued_qty", 0)) > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot cancel a requirement that already has posted stock issues. Use Short-Close Remainder for unissued balance.",
+        )
+    reason = validate_meaningful_text(payload.reason, "Cancellation reason", required=True, max_length=1000)
+    now = utc_now_iso()
+
+    # Release any active reservations atomically
+    lines = req.get("lines") or []
+    updated_lines = []
+    for line in lines:
+        res_qty = dec(line.get("reserved_qty", 0))
+        if res_qty > 0 and line.get("item_id"):
+            store_id = line.get("reserved_store_id") or req.get("reserved_store_id") or req.get("preferred_store_id") or "STR-CENTRAL"
+            await post_stock_ledger(
+                item_id=line["item_id"],
+                store_id=store_id,
+                txn_type="RELEASE_RESERVE",
+                qty_delta=-res_qty,
+                actor=current_user,
+                reference_type="Requirement",
+                reference_id=req_id,
+                remarks=f"Released on cancellation: {reason}",
+                skip_store_role_check=True,
+            )
+        updated_lines.append({**line, "reserved_qty": 0.0, "outstanding_qty": 0.0, "status": "Cancelled"})
+
+    if not lines and dec(req.get("reserved_qty", 0)) > 0 and req.get("item_id"):
+        res_qty = dec(req.get("reserved_qty", 0))
+        store_id = req.get("reserved_store_id") or req.get("preferred_store_id") or "STR-CENTRAL"
+        await post_stock_ledger(
+            item_id=req["item_id"],
+            store_id=store_id,
+            txn_type="RELEASE_RESERVE",
+            qty_delta=-res_qty,
+            actor=current_user,
+            reference_type="Requirement",
+            reference_id=req_id,
+            remarks=f"Released on cancellation: {reason}",
+            skip_store_role_check=True,
+        )
+
+    await db["requirements"].update_one(
+        {"id": req_id},
+        {
+            "$set": {
+                "status": "Cancelled",
+                "reserved_qty": 0.0,
+                "outstanding_qty": 0.0,
+                "cancel_reason": reason,
+                "revision": int(req.get("revision", 1)) + 1,
+                "updated_at": now,
+                **({"lines": updated_lines} if updated_lines else {}),
+            },
+            "$push": {"timeline": {"status": "Cancelled", "actor": current_user["full_name"], "timestamp": now, "note": reason}},
+        },
+    )
+    await log_audit(current_user, "REQUIREMENT_CANCELLED", "Requirements", "Requirement", req_id, previous_value=req["status"], new_value="Cancelled", reason=reason)
+    updated = await db["requirements"].find_one({"id": req_id})
+    return _safe_requirement_response(updated, current_user)
+
+
+@router.post("/{req_id}/short-close")
+@transactional
+async def short_close_remainder(
+    req_id: str,
+    payload: ShortCloseRequest,
+    current_user: Dict[str, Any] = Depends(require_roles(["Department Head (HOD)", "Principal", "Management/Admin", "System Administrator"])),
+):
+    """Short-close unissued approved demand (O only). Never closes unacknowledged posted issues."""
     db = get_db()
     req = await db["requirements"].find_one({"id": req_id})
     if not req:
         raise HTTPException(status_code=404, detail="Requirement not found")
     require_requirement_scope(current_user, req)
+    _check_expected_revision(req, payload.expected_revision)
+
+    reason = validate_meaningful_text(payload.reason, "Short-close reason", required=True, max_length=1000)
+    line = _get_requirement_line(req, payload.line_id)
+    outstanding = dec(line.get("outstanding_qty", 0))
+    reserved = dec(line.get("reserved_qty", 0))
+    unreserved_o = outstanding - reserved
+    if unreserved_o <= 0:
+        raise HTTPException(
+            status_code=409,
+            detail="No unreserved unissued demand remains to short-close. Release active reservations first.",
+        )
+
+    uom_code = line.get("unit_of_measurement", "Nos")
+    close_qty = unreserved_o if payload.quantity is None else parse_quantity(payload.quantity, uom_code, field_label="Short-close quantity")
+    if close_qty > unreserved_o:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot short-close {dec_num(close_qty, 3)}; only {dec_num(unreserved_o, 3)} unreserved demand remains",
+        )
+
+    now = utc_now_iso()
+    new_short_closed = dec(line.get("short_closed_qty", 0)) + close_qty
+    new_outstanding = outstanding - close_qty
+    if req.get("lines"):
+        updated_fields = {
+            "short_closed_qty": dec_num(new_short_closed, 3),
+            "outstanding_qty": dec_num(new_outstanding, 3),
+        }
+        updated_fields["status"] = _derive_line_status({**line, **updated_fields})
+        updated_lines = _replace_requirement_line(req, line["id"], updated_fields)
+        totals = _line_header_totals(updated_lines)
+        new_status = _header_status_from_lines(updated_lines, req["status"])
+        await db["requirements"].update_one(
+            {"id": req_id},
+            {
+                "$set": {**totals, "lines": updated_lines, "status": new_status, "revision": int(req.get("revision", 1)) + 1, "updated_at": now},
+                "$push": {"timeline": {"status": "Short-Closed Remainder", "actor": current_user["full_name"], "timestamp": now, "note": f"Short-closed {dec_num(close_qty, 3)} {uom_code} on {line['id']}: {reason}"}},
+            },
+        )
+    else:
+        await db["requirements"].update_one(
+            {"id": req_id},
+            {
+                "$set": {
+                    "short_closed_qty": dec_num(new_short_closed, 3),
+                    "outstanding_qty": dec_num(new_outstanding, 3),
+                    "revision": int(req.get("revision", 1)) + 1,
+                    "updated_at": now,
+                },
+                "$push": {"timeline": {"status": "Short-Closed Remainder", "actor": current_user["full_name"], "timestamp": now, "note": f"Short-closed {dec_num(close_qty, 3)} {uom_code}: {reason}"}},
+            },
+        )
+        await _sync_requirement_receipt_state(db, req_id, now)
+
+    await log_audit(
+        current_user, "REQUIREMENT_SHORT_CLOSED", "Requirements", "Requirement", req_id,
+        new_value={"line_id": line.get("id"), "short_closed_qty": dec_num(close_qty, 3)}, reason=reason,
+    )
+    updated = await db["requirements"].find_one({"id": req_id})
+    return _safe_requirement_response(updated, current_user)
+
+
+@router.get("/{req_id}/stock-availability")
+async def preview_stock_availability(
+    req_id: str,
+    line_id: Optional[str] = Query(None),
+    store_id: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    db = get_db()
+    req = await db["requirements"].find_one({"id": req_id})
+    if not req:
+        raise HTTPException(status_code=404, detail="Requirement not found")
+    await _require_requirement_access(db, current_user, req)
     if not set(get_effective_roles(current_user)).intersection({"Store Manager", "System Administrator", "Management/Admin"}):
         raise HTTPException(status_code=403, detail="Store availability is restricted to authorized store roles")
 
-    matched_item = None
-    if req.get("item_id"):
-        matched_item = await db["inventory_items"].find_one({"id": req["item_id"]})
-    if not matched_item:
-        matched_item = await db["inventory_items"].find_one(
-            {"name": {"$regex": req["item_name"].strip(), "$options": "i"}}
-        )
+    store_scope = await authorized_store_ids(db, current_user)
+    if store_id:
+        await require_store_access(db, current_user, store_id)
+    elif store_scope is not None and not store_scope:
+        raise HTTPException(status_code=403, detail="No store is assigned to this account")
 
-    stores = await db["store_locations"].find({}).to_list(50)
+    line = _get_requirement_line(req, line_id)
+    if line.get("item_type") == "Service":
+        raise HTTPException(status_code=400, detail="Service lines do not use physical store inventory")
+
+    matched_item = await db["inventory_items"].find_one({"id": line["item_id"]}) if line.get("item_id") else None
+    store_filter = {"id": {"$in": list(store_scope)}} if store_scope is not None else {}
+    stores = await db["store_locations"].find(store_filter).to_list(50)
     store_lookup = {s["id"]: s["name"] for s in stores}
     store_breakdown = []
-    total_available = 0.0
+    total_available = Decimal("0")
     if matched_item:
         for sid, bal in (matched_item.get("store_balances") or {}).items():
-            avail = max(0.0, float(bal.get("on_hand", 0)) - float(bal.get("reserved", 0)) - float(bal.get("quarantine", 0)))
+            if store_scope is not None and sid not in store_scope:
+                continue
+            if store_id and sid != store_id:
+                continue
+            avail = compute_store_available(bal)
             total_available += avail
             store_breakdown.append({
                 "store_id": sid,
                 "store_name": store_lookup.get(sid, sid),
-                "on_hand": float(bal.get("on_hand", 0)),
-                "reserved": float(bal.get("reserved", 0)),
-                "quarantine": float(bal.get("quarantine", 0)),
-                "available": round(avail, 2),
+                "on_hand": dec_num(dec(bal.get("on_hand", 0)), 3),
+                "reserved": dec_num(dec(bal.get("reserved", 0)), 3),
+                "quarantine": dec_num(dec(bal.get("quarantine", 0)), 3),
+                "available": dec_num(avail, 3),
             })
 
-    needed = float(req.get("outstanding_qty", req["quantity"]))
-    if total_available >= needed and needed > 0 and req.get("item_type") != "Service":
-        scenario = "Scenario A — Full Availability (Internal Fulfilment)"
-    elif total_available > 0 and req.get("item_type") != "Service":
-        scenario = f"Scenario B — Partial Availability (Issue {total_available}, Procure {round(needed - total_available, 2)})"
+    needed = dec(line.get("outstanding_qty", line.get("quantity", 0)))
+    line_reserved = dec(line.get("reserved_qty", 0))
+    unreserved_needed = max(Decimal("0"), needed - line_reserved)
+    if not matched_item:
+        scenario = "Pending Classification — No linked catalogue item"
+    elif total_available >= unreserved_needed and unreserved_needed > 0:
+        scenario = "Full Availability — Internal Fulfilment Ready"
+    elif total_available > 0:
+        scenario = f"Partial Availability — Up to {dec_num(total_available, 3)} available; {dec_num(unreserved_needed - total_available, 3)} remains pending"
     else:
-        scenario = f"Scenario C — No Stock Available (Procure full {needed})"
+        scenario = f"No Stock Available — {dec_num(unreserved_needed, 3)} remains pending stock"
 
     return {
         "requirement_id": req_id,
+        "line_id": line.get("id"),
         "matched_item_id": matched_item["id"] if matched_item else None,
         "matched_item_code": matched_item["item_code"] if matched_item else None,
         "matched_item_name": matched_item["name"] if matched_item else None,
-        "requested_qty": req["quantity"],
-        "outstanding_qty": needed,
-        "total_available": round(total_available, 2),
+        "item_version": int((matched_item or {}).get("version", 0)),
+        "unit_of_measurement": line.get("unit_of_measurement", req.get("unit_of_measurement", "Nos")),
+        "requested_qty": line.get("quantity", req["quantity"]),
+        "reserved_qty": dec_num(line_reserved, 3),
+        "outstanding_qty": dec_num(needed, 3),
+        "unreserved_outstanding_qty": dec_num(unreserved_needed, 3),
+        "total_available": dec_num(total_available, 3),
         "recommended_scenario": scenario,
         "store_breakdown": store_breakdown,
     }
 
 
 @router.post("/{req_id}/stock-check")
+@transactional
 async def execute_stock_check(
     req_id: str,
     payload: StockCheckAction,
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
     current_user: Dict[str, Any] = Depends(require_roles(["Store Manager", "System Administrator", "Management/Admin"])),
 ):
-    """
-    Core EduProcure Business Rule:
-    - Scenario A: Full stock -> Issue full qty -> Status = Fulfilled (no purchase).
-    - Scenario B: Partial stock -> Issue available -> Outstanding qty only goes to Procurement Required.
-    - Scenario C: Zero stock -> Outstanding full qty goes to Procurement Required.
-    - Also supports stock reservation and substitute proposal.
-    """
     db = get_db()
+    idem_key = x_idempotency_key or payload.idempotency_key
+    cached = await check_idempotency(
+        db, actor_id=current_user["id"], action="stock_check",
+        resource_id=req_id, idempotency_key=idem_key, payload=payload.model_dump(),
+    )
+    if cached is not None:
+        return cached
+
     req = await db["requirements"].find_one({"id": req_id})
     if not req:
         raise HTTPException(status_code=404, detail="Requirement not found")
-    if req["status"] not in ("Stock Check", "Approved", "Partially Fulfilled"):
+    await _require_requirement_access(db, current_user, req)
+    await require_store_access(db, current_user, payload.store_id)
+    if payload.action not in {"issue", "reserve", "propose_substitute"}:
+        raise HTTPException(status_code=400, detail="Action must be issue, reserve, or propose_substitute")
+
+    line = _get_requirement_line(req, payload.line_id)
+    if req["status"] not in (
+        "Stock Check", "Approved", "Partially Fulfilled", "Stock Reserved",
+        "Pending Stock", "Pending Classification", "External / Service Pending",
+        "Issued - Awaiting Acknowledgement",
+    ):
         raise HTTPException(status_code=400, detail=f"Stock check not valid when status is '{req['status']}'")
+
+    if line.get("item_type") == "Service":
+        raise HTTPException(status_code=400, detail="Service lines cannot be processed through physical stock issue/reservation")
 
     if payload.action == "propose_substitute":
         if not payload.substitute_item_id:
             raise HTTPException(status_code=400, detail="Substitute item ID is required")
-        sub_item = await db["inventory_items"].find_one({"id": payload.substitute_item_id})
+        sub_item = await db["inventory_items"].find_one({"id": payload.substitute_item_id, "is_active": {"$ne": False}})
         if not sub_item:
             raise HTTPException(status_code=404, detail="Substitute item not found")
+        original_item = await db["inventory_items"].find_one({"id": line.get("item_id")}) if line.get("item_id") else None
+        permitted_substitutes = set((original_item or {}).get("approved_substitute_item_ids") or [])
+        if sub_item["id"] == line.get("item_id") or sub_item["id"] not in permitted_substitutes:
+            raise HTTPException(status_code=400, detail="This item is not an approved substitute for the selected line")
+        if sub_item.get("unit_of_measurement") != line.get("unit_of_measurement"):
+            raise HTTPException(status_code=400, detail="Substitute unit must match the requirement line")
+        sub_balance = (sub_item.get("store_balances") or {}).get(payload.store_id) or {}
+        sub_available = compute_store_available(sub_balance)
+        if sub_available <= 0:
+            raise HTTPException(status_code=409, detail="The approved substitute has no available stock in the selected store")
         proposal = {
+            "line_id": line.get("id"),
             "substitute_item_id": sub_item["id"],
             "substitute_item_code": sub_item["item_code"],
             "substitute_item_name": sub_item["name"],
-            "available_qty": sub_item.get("available_qty", 0),
+            "available_qty": dec_num(sub_available, 3),
             "store_id": payload.store_id,
             "proposed_by": current_user["full_name"],
             "proposed_at": utc_now_iso(),
@@ -476,7 +1409,7 @@ async def execute_stock_check(
         )
         await create_notification(
             title=f"Substitute Item Proposed: {req_id}",
-            message=f"Store proposed '{sub_item['name']}' instead of '{req['item_name']}'. Please accept or decline.",
+            message=f"Store proposed '{sub_item['name']}' for requirement {req_id}. Please accept or decline.",
             category="Requirements",
             severity="info",
             target_user_ids=[req["requester_id"]],
@@ -485,51 +1418,87 @@ async def execute_stock_check(
             action_url="/requirements",
         )
         updated = await db["requirements"].find_one({"id": req_id})
-        updated.pop("_id", None)
-        return updated
+        resp = _safe_requirement_response(updated, current_user)
+        await save_idempotency(db, actor_id=current_user["id"], action="stock_check", resource_id=req_id, idempotency_key=idem_key, payload=payload.model_dump(), response=resp)
+        return resp
 
-    # Find linked or matching item
-    item_id = req.get("item_id")
-    item = await db["inventory_items"].find_one({"id": item_id}) if item_id else None
+    # Strictly look up linked item_id only — NO regex fallback for custom lines!
+    item = await db["inventory_items"].find_one({"id": line.get("item_id")}) if line.get("item_id") else None
     if not item:
-        item = await db["inventory_items"].find_one({"name": {"$regex": req["item_name"].strip(), "$options": "i"}})
-
-    needed = float(req.get("outstanding_qty", req["quantity"]))
-    bal = (item.get("store_balances") or {}).get(payload.store_id) if item else None
-    avail_in_store = max(0.0, float(bal.get("on_hand", 0)) - float(bal.get("reserved", 0)) - float(bal.get("quarantine", 0))) if bal else 0.0
-
-    # Services or non-stock items bypass physical issue straight to Procurement Required
-    if req.get("item_type") == "Service" or not item or avail_in_store <= 0 or (payload.issue_qty is not None and payload.issue_qty == 0):
+        pending_state = "Pending Classification"
+        changed_lines = _replace_requirement_line(req, line["id"], {"status": pending_state}) if req.get("lines") else []
+        header_state = _header_status_from_lines(changed_lines, req["status"]) if changed_lines else pending_state
+        updates: Dict[str, Any] = {"status": header_state, "updated_at": utc_now_iso()}
+        if req.get("lines"):
+            updates["lines"] = changed_lines
+            updates.update(_line_header_totals(changed_lines))
         tl = {
-            "status": "Procurement Required",
+            "status": pending_state,
             "actor": current_user["full_name"],
             "timestamp": utc_now_iso(),
-            "note": f"Scenario C — Zero usable store stock in {payload.store_id}. Outstanding qty {needed} routed for PR. {payload.remarks or ''}",
+            "note": f"Line {line.get('id', req_id)} has no linked catalogue item and requires authorized classification.",
         }
-        await db["requirements"].update_one(
-            {"id": req_id},
-            {"$set": {"status": "Procurement Required", "updated_at": utc_now_iso()}, "$push": {"timeline": tl}},
+        await db["requirements"].update_one({"id": req_id}, {"$set": updates, "$push": {"timeline": tl}})
+        updated = await db["requirements"].find_one({"id": req_id})
+        return _safe_requirement_response(updated, current_user)
+
+    needed = dec(line.get("outstanding_qty", line.get("quantity", 0)))
+    line_reserved = dec(line.get("reserved_qty", 0))
+    unreserved_needed = max(Decimal("0"), needed - line_reserved)
+    if unreserved_needed <= 0:
+        raise HTTPException(
+            status_code=409,
+            detail="No unreserved demand remains on this line. Use Handover Reserved or Release Reservation.",
         )
-        await log_audit(current_user, "STOCK_CHECK_NONE", "Requirements", "Requirement", req_id, new_value={"outstanding_qty": needed}, reason=payload.remarks)
+
+    bal = (item.get("store_balances") or {}).get(payload.store_id)
+    avail_in_store = compute_store_available(bal)
+
+    if avail_in_store <= 0:
+        pending_state = "Pending Stock"
+        changed_lines = _replace_requirement_line(req, line["id"], {"status": pending_state}) if req.get("lines") else []
+        header_state = _header_status_from_lines(changed_lines, req["status"]) if changed_lines else pending_state
+        updates = {"status": header_state, "updated_at": utc_now_iso()}
+        if req.get("lines"):
+            updates["lines"] = changed_lines
+            updates.update(_line_header_totals(changed_lines))
+        tl = {
+            "status": pending_state,
+            "actor": current_user["full_name"],
+            "timestamp": utc_now_iso(),
+            "note": f"No usable stock in {payload.store_id}; unissued demand {dec_num(unreserved_needed, 3)} remains pending.",
+        }
+        await db["requirements"].update_one({"id": req_id}, {"$set": updates, "$push": {"timeline": tl}})
         await create_notification(
-            title=f"Procurement Required: {req_id}",
-            message=f"No stock available for {req['item_name']} ({needed} {req['unit_of_measurement']}). Ready for PR generation.",
-            category="Procurement",
-            severity="info",
-            target_roles=["Procurement Officer"],
+            title=f"Stock pending: {req_id}",
+            message=f"{line['item_name']} remains pending stock.",
+            category="Inventory",
+            target_user_ids=[req["requester_id"]],
             entity_type="Requirement",
             entity_id=req_id,
-            action_url="/requisitions",
+            action_url="/requirements",
         )
         updated = await db["requirements"].find_one({"id": req_id})
-        updated.pop("_id", None)
-        return updated
+        return _safe_requirement_response(updated, current_user)
 
-    qty_to_process = min(needed, avail_in_store) if payload.issue_qty is None else min(float(payload.issue_qty), needed, avail_in_store)
-    if qty_to_process <= 0:
-        raise HTTPException(status_code=400, detail="Issue/reserve quantity must be positive")
-
-    new_outstanding = round(needed - qty_to_process, 2)
+    # Explicit confirmed quantity — NO silent min() capping!
+    if payload.issue_qty is None or (isinstance(payload.issue_qty, str) and not payload.issue_qty.strip()):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Explicit confirmed quantity is required (max permitted for this line and store: {dec_num(min(unreserved_needed, avail_in_store), 3)})",
+        )
+    uom_code = line.get("unit_of_measurement", item.get("unit_of_measurement", "Nos"))
+    qty_to_process = parse_quantity(payload.issue_qty, uom_code, field_label="Transaction quantity")
+    if qty_to_process > unreserved_needed:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Requested quantity ({dec_num(qty_to_process, 3)}) exceeds unreserved line demand ({dec_num(unreserved_needed, 3)})",
+        )
+    if qty_to_process > avail_in_store:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Requested quantity ({dec_num(qty_to_process, 3)}) exceeds available stock in {payload.store_id} ({dec_num(avail_in_store, 3)})",
+        )
 
     if payload.action == "reserve":
         await post_stock_ledger(
@@ -540,181 +1509,220 @@ async def execute_stock_check(
             actor=current_user,
             reference_type="Requirement",
             reference_id=req_id,
-            remarks=f"Stock reserved for {req_id}: {payload.remarks or ''}",
+            remarks=f"Stock reserved for {req_id} ({line.get('id', '')}): {payload.remarks or ''}",
         )
-        new_status = "Stock Reserved" if new_outstanding == 0 else "Partially Fulfilled"
-        tl = {
-            "status": new_status,
-            "actor": current_user["full_name"],
-            "timestamp": utc_now_iso(),
-            "note": f"Reserved {qty_to_process} {req['unit_of_measurement']} in {payload.store_id}. Outstanding for PR: {new_outstanding}.",
-        }
-        await db["requirements"].update_one(
-            {"id": req_id},
-            {
-                "$set": {
-                    "item_id": item["id"],
-                    "reserved_qty": round(float(req.get("reserved_qty", 0)) + qty_to_process, 2),
-                    "reserved_store_id": payload.store_id,
-                    "outstanding_qty": new_outstanding,
-                    "status": new_status,
-                    "updated_at": utc_now_iso(),
+        reserved_total = line_reserved + qty_to_process
+        now = utc_now_iso()
+        if req.get("lines"):
+            line_updates = _replace_requirement_line(req, line["id"], {
+                "reserved_qty": dec_num(reserved_total, 3),
+                "status": "Stock Reserved" if reserved_total >= needed else "Partially Fulfilled",
+                "reserved_store_id": payload.store_id,
+            })
+            new_status = _header_status_from_lines(line_updates, req["status"])
+            await db["requirements"].update_one(
+                {"id": req_id},
+                {
+                    "$set": {**_line_header_totals(line_updates), "lines": line_updates, "status": new_status, "updated_at": now},
+                    "$push": {"timeline": {"status": new_status, "actor": current_user["full_name"], "timestamp": now, "note": f"Reserved {dec_num(qty_to_process, 3)} {uom_code} in {payload.store_id}. Unissued demand remains {dec_num(needed, 3)}."}},
                 },
-                "$push": {"timeline": tl},
-            },
-        )
+            )
+        else:
+            new_status = "Stock Reserved" if reserved_total >= needed else "Partially Fulfilled"
+            await db["requirements"].update_one(
+                {"id": req_id},
+                {
+                    "$set": {"item_id": item["id"], "reserved_qty": dec_num(reserved_total, 3), "reserved_store_id": payload.store_id, "status": new_status, "updated_at": now},
+                    "$push": {"timeline": {"status": new_status, "actor": current_user["full_name"], "timestamp": now, "note": f"Reserved {dec_num(qty_to_process, 3)} {uom_code} in {payload.store_id}."}},
+                },
+            )
         await create_notification(
             title=f"Stock Ready for Collection: {req_id}",
-            message=f"{qty_to_process} {req['unit_of_measurement']} of {item['name']} reserved for pickup at {payload.store_id}.",
+            message=f"{dec_num(qty_to_process, 3)} {uom_code} of {item['name']} has been reserved for collection.",
             category="Inventory",
             severity="info",
             target_user_ids=[req["requester_id"]],
             entity_type="Requirement",
             entity_id=req_id,
-            action_url="/requirements",
+            action_url="/requirements?collection=ready",
         )
     else:
-        issue_id = await next_sequence_code("ISS", include_year=True, pad=5)
-        await post_stock_ledger(
-            item_id=item["id"],
+        await _post_internal_issue(
+            db,
+            req=req,
+            line=line,
+            item=item,
             store_id=payload.store_id,
-            txn_type="STOCK_OUT",
-            qty_delta=-qty_to_process,
+            qty=qty_to_process,
+            consume_reserved=Decimal("0"),
             actor=current_user,
-            reference_type="Requirement",
-            reference_id=req_id,
-            remarks=f"Internal issue {issue_id} for {req_id}: {payload.remarks or ''}",
-            extra={"issue_id": issue_id, "department_name": req["department_name"], "issued_to_name": req["requester_name"]},
+            handover_condition=payload.handover_condition,
+            expected_return_date=payload.expected_return_date,
+            alternate_recipient_id=payload.alternate_recipient_id,
+            alternate_recipient_auth_note=payload.alternate_recipient_auth_note,
+            remarks=payload.remarks or "",
         )
-        is_ret = payload.is_returnable or req.get("item_type") == "Returnable"
-        await db["stock_issues"].insert_one({
-            "id": issue_id,
-            "issue_number": issue_id,
-            "item_id": item["id"],
-            "item_name": item["name"],
-            "store_id": payload.store_id,
-            "unit_of_measurement": req["unit_of_measurement"],
-            "quantity": qty_to_process,
-            "returned_qty": 0.0,
-            "is_returnable": is_ret,
-            "expected_return_date": payload.expected_return_date,
-            "department_name": req["department_name"],
-            "issued_to_name": req["requester_name"],
-            "issued_to_id": req.get("requester_id"),
-            "reference_type": "Requirement",
-            "reference_id": req_id,
-            "status": "Pending Return" if is_ret else "Issued",
-            "receipt_status": "Awaiting Acknowledgement",
-            "acknowledged_qty": 0.0,
-            "issued_by": current_user["full_name"],
-            "issued_by_id": current_user["id"],
-            "issued_at": utc_now_iso(),
-        })
-        new_issued = round(float(req.get("issued_qty", 0)) + qty_to_process, 2)
-        new_status = "Issued - Awaiting Acknowledgement" if new_outstanding == 0 else "Partially Fulfilled"
-        scenario_label = "Scenario A — Full Availability" if new_outstanding == 0 else "Scenario B — Partial Availability"
-        tl = {
-            "status": new_status,
-            "actor": current_user["full_name"],
-            "timestamp": utc_now_iso(),
-            "note": f"{scenario_label}: Issued {qty_to_process} ({issue_id}). Outstanding for procurement: {new_outstanding}.",
-        }
-        await db["requirements"].update_one(
-            {"id": req_id},
-            {
-                "$set": {
-                    "item_id": item["id"],
-                    "issued_qty": new_issued,
-                    "outstanding_qty": new_outstanding,
-                    "status": new_status,
-                    "updated_at": utc_now_iso(),
-                },
-                "$push": {"issue_ids": issue_id, "timeline": tl},
-            },
-        )
-        await log_audit(
-            current_user, "STOCK_ISSUED_FOR_REQ", "Requirements", "Requirement", req_id,
-            new_value={"issue_id": issue_id, "issued_qty": qty_to_process, "outstanding_qty": new_outstanding},
-            reason=payload.remarks,
-        )
-        if new_outstanding > 0:
-            await create_notification(
-                title=f"Partial Issue & Shortfall PR Needed: {req_id}",
-                message=f"Issued {qty_to_process} of {req['quantity']}. Generate PR for ONLY the remaining {new_outstanding} {req['unit_of_measurement']}.",
-                category="Procurement",
-                severity="warning",
-                target_roles=["Procurement Officer"],
-                entity_type="Requirement",
-                entity_id=req_id,
-                action_url="/requisitions",
-            )
 
     updated = await db["requirements"].find_one({"id": req_id})
-    updated.pop("_id", None)
-    return updated
+    resp = _safe_requirement_response(updated, current_user)
+    await save_idempotency(
+        db, actor_id=current_user["id"], action="stock_check",
+        resource_id=req_id, idempotency_key=idem_key, payload=payload.model_dump(), response=resp,
+    )
+    return resp
 
 
 @router.post("/{req_id}/issue-reserved")
+@transactional
 async def issue_reserved_stock(
     req_id: str,
+    line_id: Optional[str] = Query(None),
+    payload: Optional[IssueReservedRequest] = None,
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
     current_user: Dict[str, Any] = Depends(require_roles(["Store Manager", "System Administrator", "Management/Admin"])),
 ):
     db = get_db()
+    body = payload or IssueReservedRequest(line_id=line_id)
+    effective_line_id = body.line_id or line_id
+    idem_key = x_idempotency_key or body.idempotency_key
+    cached = await check_idempotency(
+        db, actor_id=current_user["id"], action="issue_reserved",
+        resource_id=req_id, idempotency_key=idem_key,
+        payload={**body.model_dump(), "line_id": effective_line_id},
+    )
+    if cached is not None:
+        return cached
+
     req = await db["requirements"].find_one({"id": req_id})
     if not req:
         raise HTTPException(status_code=404, detail="Requirement not found")
-    require_requirement_scope(current_user, req)
-    res_qty = float(req.get("reserved_qty", 0))
+    await _require_requirement_access(db, current_user, req)
+    line = _get_requirement_line(req, effective_line_id)
+    res_qty = dec(line.get("reserved_qty", req.get("reserved_qty", 0)))
     if res_qty <= 0:
         raise HTTPException(status_code=400, detail="No reserved stock to issue")
-    store_id = req.get("reserved_store_id") or req.get("preferred_store_id") or "STR-CENTRAL"
-    issue_id = await next_sequence_code("ISS", include_year=True, pad=5)
-    await post_stock_ledger(
-        item_id=req["item_id"],
+
+    uom_code = line.get("unit_of_measurement", req.get("unit_of_measurement", "Nos"))
+    handover_qty = res_qty if body.issue_qty is None else parse_quantity(body.issue_qty, uom_code, field_label="Handover quantity")
+    if handover_qty > res_qty:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Handover quantity ({dec_num(handover_qty, 3)}) exceeds active reservation ({dec_num(res_qty, 3)})",
+        )
+
+    store_id = line.get("reserved_store_id") or req.get("reserved_store_id") or req.get("preferred_store_id") or "STR-CENTRAL"
+    item_id = line.get("item_id") or req.get("item_id")
+    item = await db["inventory_items"].find_one({"id": item_id})
+    if not item:
+        raise HTTPException(status_code=404, detail="Linked inventory item not found")
+
+    await _post_internal_issue(
+        db,
+        req=req,
+        line=line,
+        item=item,
         store_id=store_id,
-        txn_type="STOCK_OUT",
-        qty_delta=-res_qty,
+        qty=handover_qty,
+        consume_reserved=handover_qty,
+        actor=current_user,
+        handover_condition=body.handover_condition,
+        expected_return_date=body.expected_return_date,
+        alternate_recipient_id=body.alternate_recipient_id,
+        alternate_recipient_auth_note=body.alternate_recipient_auth_note,
+        remarks=body.remarks or "Reserved stock handed over",
+    )
+    updated = await db["requirements"].find_one({"id": req_id})
+    resp = _safe_requirement_response(updated, current_user)
+    await save_idempotency(
+        db, actor_id=current_user["id"], action="issue_reserved",
+        resource_id=req_id, idempotency_key=idem_key,
+        payload={**body.model_dump(), "line_id": effective_line_id}, response=resp,
+    )
+    return resp
+
+
+@router.post("/{req_id}/release-reservation")
+@transactional
+async def release_reservation(
+    req_id: str,
+    payload: ReleaseReservationRequest,
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
+    current_user: Dict[str, Any] = Depends(require_roles(["Store Manager", "System Administrator", "Management/Admin"])),
+):
+    db = get_db()
+    idem_key = x_idempotency_key or payload.idempotency_key
+    cached = await check_idempotency(
+        db, actor_id=current_user["id"], action="release_reservation",
+        resource_id=req_id, idempotency_key=idem_key, payload=payload.model_dump(),
+    )
+    if cached is not None:
+        return cached
+
+    req = await db["requirements"].find_one({"id": req_id})
+    if not req:
+        raise HTTPException(status_code=404, detail="Requirement not found")
+    await _require_requirement_access(db, current_user, req)
+    reason = validate_meaningful_text(payload.reason, "Release reason", required=True, max_length=1000)
+
+    line = _get_requirement_line(req, payload.line_id)
+    res_qty = dec(line.get("reserved_qty", req.get("reserved_qty", 0)))
+    if res_qty <= 0:
+        raise HTTPException(status_code=400, detail="No active reservation to release")
+    uom_code = line.get("unit_of_measurement", "Nos")
+    rel_qty = res_qty if payload.quantity is None else parse_quantity(payload.quantity, uom_code, field_label="Release quantity")
+    if rel_qty > res_qty:
+        raise HTTPException(status_code=409, detail=f"Cannot release {dec_num(rel_qty, 3)}; only {dec_num(res_qty, 3)} reserved")
+
+    store_id = line.get("reserved_store_id") or req.get("reserved_store_id") or req.get("preferred_store_id") or "STR-CENTRAL"
+    item_id = line.get("item_id") or req.get("item_id")
+    await post_stock_ledger(
+        item_id=item_id,
+        store_id=store_id,
+        txn_type="RELEASE_RESERVE",
+        qty_delta=-rel_qty,
         actor=current_user,
         reference_type="Requirement",
         reference_id=req_id,
-        remarks=f"Issued reserved stock ({issue_id}) for {req_id}",
-        extra={"consume_reserved": res_qty, "issue_id": issue_id},
+        remarks=f"Released reservation ({line.get('id', req_id)}): {reason}",
     )
-    is_returnable = req.get("item_type") == "Returnable"
-    await db["stock_issues"].insert_one({
-        "id": issue_id, "issue_number": issue_id, "item_id": req["item_id"],
-        "item_name": req["item_name"], "store_id": store_id, "quantity": res_qty,
-        "unit_of_measurement": req.get("unit_of_measurement", ""),
-        "returned_qty": 0.0, "is_returnable": is_returnable,
-        "expected_return_date": None, "department_name": req.get("department_name", ""),
-        "issued_to_name": req.get("requester_name", ""), "issued_to_id": req.get("requester_id"),
-        "reference_type": "Requirement", "reference_id": req_id,
-        "status": "Pending Return" if is_returnable else "Issued",
-        "receipt_status": "Awaiting Acknowledgement", "acknowledged_qty": 0.0,
-        "issued_by": current_user["full_name"], "issued_by_id": current_user["id"],
-        "issued_at": utc_now_iso(),
-    })
-    new_issued = round(float(req.get("issued_qty", 0)) + res_qty, 2)
-    new_status = "Issued - Awaiting Acknowledgement" if float(req.get("outstanding_qty", 0)) == 0 else "Partially Fulfilled"
-    tl = {
-        "status": new_status,
-        "actor": current_user["full_name"],
-        "timestamp": utc_now_iso(),
-        "note": f"Handed over {res_qty} reserved units ({issue_id}).",
-    }
-    await db["requirements"].update_one(
-        {"id": req_id},
-        {
-            "$set": {"reserved_qty": 0.0, "issued_qty": new_issued, "status": new_status, "updated_at": utc_now_iso()},
-            "$push": {"issue_ids": issue_id, "timeline": tl},
-        },
-    )
+
+    new_reserved = res_qty - rel_qty
+    now = utc_now_iso()
+    if req.get("lines"):
+        updated_fields = {"reserved_qty": dec_num(new_reserved, 3)}
+        if new_reserved == 0 and dec(line.get("issued_qty", 0)) == 0:
+            updated_fields["status"] = "Stock Check"
+        else:
+            updated_fields["status"] = _derive_line_status({**line, **updated_fields})
+        updated_lines = _replace_requirement_line(req, line["id"], updated_fields)
+        totals = _line_header_totals(updated_lines)
+        new_status = _header_status_from_lines(updated_lines, req["status"])
+        await db["requirements"].update_one(
+            {"id": req_id},
+            {
+                "$set": {**totals, "lines": updated_lines, "status": new_status, "updated_at": now},
+                "$push": {"timeline": {"status": "Reservation Released", "actor": current_user["full_name"], "timestamp": now, "note": f"Released {dec_num(rel_qty, 3)} {uom_code}: {reason}"}},
+            },
+        )
+    else:
+        new_status = "Stock Check" if (new_reserved == 0 and dec(req.get("issued_qty", 0)) == 0) else req["status"]
+        await db["requirements"].update_one(
+            {"id": req_id},
+            {
+                "$set": {"reserved_qty": dec_num(new_reserved, 3), "status": new_status, "updated_at": now},
+                "$push": {"timeline": {"status": "Reservation Released", "actor": current_user["full_name"], "timestamp": now, "note": f"Released {dec_num(rel_qty, 3)} {uom_code}: {reason}"}},
+            },
+        )
+
+    await log_audit(current_user, "RESERVATION_RELEASED", "Requirements", "Requirement", req_id, new_value={"released_qty": dec_num(rel_qty, 3), "line_id": line.get("id")}, reason=reason)
     updated = await db["requirements"].find_one({"id": req_id})
-    updated.pop("_id", None)
-    return updated
+    resp = _safe_requirement_response(updated, current_user)
+    await save_idempotency(db, actor_id=current_user["id"], action="release_reservation", resource_id=req_id, idempotency_key=idem_key, payload=payload.model_dump(), response=resp)
+    return resp
 
 
 @router.put("/{req_id}/substitute-decision")
+@transactional
 async def decide_substitute(
     req_id: str,
     payload: SubstituteDecision,
@@ -724,6 +1732,9 @@ async def decide_substitute(
     req = await db["requirements"].find_one({"id": req_id})
     if not req or not req.get("substitute_proposal"):
         raise HTTPException(status_code=404, detail="Substitute proposal not found")
+    await _require_requirement_access(db, current_user, req)
+    if req.get("requester_id") != current_user.get("id"):
+        raise HTTPException(status_code=403, detail="Only the requester may accept or decline a substitute")
     prop = dict(req["substitute_proposal"])
     prop["status"] = "Accepted" if payload.accepted else "Declined"
     prop["decision_by"] = current_user["full_name"]
@@ -732,8 +1743,24 @@ async def decide_substitute(
 
     updates: Dict[str, Any] = {"substitute_proposal": prop, "updated_at": utc_now_iso()}
     if payload.accepted:
-        updates["item_id"] = prop["substitute_item_id"]
-        updates["item_name"] = prop["substitute_item_name"]
+        line_id = prop.get("line_id")
+        if line_id and req.get("lines"):
+            source_line = next((row for row in req["lines"] if row.get("id") == line_id), None)
+            if not source_line:
+                raise HTTPException(status_code=409, detail="The proposed requirement line no longer exists")
+            item = await db["inventory_items"].find_one({"id": prop["substitute_item_id"], "is_active": {"$ne": False}})
+            if not item or item.get("unit_of_measurement") != source_line.get("unit_of_measurement"):
+                raise HTTPException(status_code=409, detail="The proposed substitute is no longer an active compatible catalogue item")
+            updates["lines"] = _replace_requirement_line(req, line_id, {
+                "item_id": item["id"], "item_name": item["name"],
+                "category": item.get("category"), "item_type": item.get("item_type"),
+                "classification_status": "Confirmed",
+            })
+            if req["lines"][0].get("id") == line_id:
+                updates.update({"item_id": item["id"], "item_name": item["name"], "category": item.get("category"), "item_type": item.get("item_type")})
+        else:
+            updates["item_id"] = prop["substitute_item_id"]
+            updates["item_name"] = prop["substitute_item_name"]
 
     tl = {
         "status": f"Substitute {'Accepted' if payload.accepted else 'Declined'}",
@@ -743,97 +1770,387 @@ async def decide_substitute(
     }
     await db["requirements"].update_one({"id": req_id}, {"$set": updates, "$push": {"timeline": tl}})
     updated = await db["requirements"].find_one({"id": req_id})
-    updated.pop("_id", None)
-    return updated
+    return _safe_requirement_response(updated, current_user)
 
 
 @router.put("/{req_id}/close")
+@transactional
 async def close_requirement(req_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
     db = get_db()
     req = await db["requirements"].find_one({"id": req_id})
     if not req:
         raise HTTPException(status_code=404, detail="Requirement not found")
-    require_requirement_scope(current_user, req)
+    await _require_requirement_access(db, current_user, req)
     if not set(get_effective_roles(current_user)).intersection({"System Administrator", "Management/Admin", "Principal"}):
         raise HTTPException(status_code=403, detail="Only an authorized closure role may close a requirement")
+
     issues = await db["stock_issues"].find({"reference_type": "Requirement", "reference_id": req_id}).to_list(500)
     if any(issue.get("receipt_status") != "Acknowledged" for issue in issues):
         raise HTTPException(status_code=409, detail="All issued quantities must be independently acknowledged before closure")
+    if any(dec(issue.get("pending_ack_qty", 0)) > 0 or dec(issue.get("disputed_qty", 0)) > 0 for issue in issues):
+        raise HTTPException(status_code=409, detail="Open pending or disputed receipt quantities block closure")
+
+    open_disputes = await db["receipt_discrepancies"].count_documents({"requirement_id": req_id, "status": "Open"})
+    if open_disputes > 0:
+        raise HTTPException(status_code=409, detail="Unresolved receipt discrepancy cases block closure")
+
+    # Enforce O=P=D=Q=0 invariant
+    if dec(req.get("outstanding_qty", 0)) > 0 or dec(req.get("reserved_qty", 0)) > 0:
+        raise HTTPException(status_code=409, detail="Cannot close while outstanding unissued or reserved quantities remain")
+    if dec(req.get("pending_ack_qty", 0)) > 0 or dec(req.get("disputed_qty", 0)) > 0:
+        raise HTTPException(status_code=409, detail="Cannot close while pending acknowledgement or disputed quantities remain")
     if req["status"] != "Fulfilled":
-        raise HTTPException(status_code=400, detail="Only fulfilled requirements can be closed")
-    tl = {"status": "Closed", "actor": current_user["full_name"], "timestamp": utc_now_iso(), "note": "Requirement closed"}
-    await db["requirements"].update_one({"id": req_id}, {"$set": {"status": "Closed", "updated_at": utc_now_iso()}, "$push": {"timeline": tl}})
+        raise HTTPException(status_code=409, detail=f"Only fulfilled requirements can be closed (current: {req['status']})")
+
+    now = utc_now_iso()
+    tl = {"status": "Closed", "actor": current_user["full_name"], "timestamp": now, "note": "Requirement closed (O=P=D=Q=0 verified)"}
+    await db["requirements"].update_one({"id": req_id}, {"$set": {"status": "Closed", "closed_at": now, "updated_at": now}, "$push": {"timeline": tl}})
+    await log_audit(current_user, "REQUIREMENT_CLOSED", "Requirements", "Requirement", req_id, previous_value="Fulfilled", new_value="Closed")
     updated = await db["requirements"].find_one({"id": req_id})
-    updated.pop("_id", None)
-    return updated
+    return _safe_requirement_response(updated, current_user)
 
 
 @router.post("/issues/{issue_id}/receipt")
+@transactional
 async def acknowledge_internal_receipt(
     issue_id: str,
     payload: ReceiptReport,
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    """Recipient-side receipt event. This endpoint deliberately does not touch stock."""
+    """§5.10 Recipient-side receipt event. Deliberately does NOT touch stock."""
     db = get_db()
+    idem_key = x_idempotency_key or payload.idempotency_key
+    cached = await check_idempotency(
+        db, actor_id=current_user["id"], action="acknowledge_receipt",
+        resource_id=issue_id, idempotency_key=idem_key, payload=payload.model_dump(),
+    )
+    if cached is not None:
+        return cached
+
     issue = await db["stock_issues"].find_one({"id": issue_id, "reference_type": "Requirement"})
     if not issue:
         raise HTTPException(status_code=404, detail="Issue not found")
     req = await db["requirements"].find_one({"id": issue.get("reference_id")})
     if not req:
         raise HTTPException(status_code=404, detail="Issue not found")
-    require_requirement_scope(current_user, req)
-    if issue.get("receipt_status") and issue.get("receipt_status") != "Awaiting Acknowledgement":
-        raise HTTPException(status_code=409, detail="This issue already has a receipt report")
-    if current_user.get("id") != issue.get("issued_to_id", req.get("requester_id")):
+
+    if issue.get("issued_by_id") == current_user.get("id"):
+        raise HTTPException(status_code=403, detail="The issuer cannot acknowledge receipt on behalf of the recipient")
+
+    expected_recipient = issue.get("alternate_recipient_id") or issue.get("issued_to_id") or req.get("requester_id")
+    if current_user.get("id") != expected_recipient:
         raise HTTPException(status_code=403, detail="Only the designated recipient may report receipt")
-    quantity = float(issue.get("quantity", 0))
-    received = float(payload.received_qty)
-    if received < 0 or received > quantity:
-        raise HTTPException(status_code=400, detail="Received quantity must be between zero and the issued quantity")
-    is_count = str(issue.get("unit_of_measurement", req.get("unit_of_measurement", "Nos"))).lower() in {"nos", "no", "pcs", "pc", "pieces", "number of items"}
-    if is_count and not received.is_integer():
-        raise HTTPException(status_code=400, detail="Count-based receipt quantity must be a whole number")
-    if received == quantity and payload.condition == "Good" and not payload.discrepancy_type:
-        receipt_status = "Acknowledged"
+
+    if issue.get("receipt_status") == "Acknowledged":
+        raise HTTPException(status_code=409, detail="This issue has already been fully acknowledged")
+    if issue.get("receipt_status") == "Discrepancy - Under Review":
+        raise HTTPException(status_code=409, detail="An open discrepancy is already under review for this issue")
+
+    eff_issued = dec(issue.get("effective_issued_qty", issue.get("quantity", 0)))
+    prev_ack = dec(issue.get("acknowledged_qty", 0))
+    pending_before = eff_issued - prev_ack
+    if pending_before <= 0:
+        raise HTTPException(status_code=409, detail="No pending receipt quantity remains for this issue")
+
+    uom_code = issue.get("unit_of_measurement", req.get("unit_of_measurement", "Nos"))
+    received = parse_quantity(payload.received_qty, uom_code, allow_zero=True, field_label="Received quantity")
+    if received > pending_before:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Received quantity ({dec_num(received, 3)}) exceeds remaining unconfirmed issued quantity ({dec_num(pending_before, 3)})",
+        )
+    if payload.condition not in {"Good", "Damaged", "Wrong Item"}:
+        raise HTTPException(status_code=400, detail="Condition must be Good, Damaged, or Wrong Item")
+
+    if payload.accepted_qty is not None and not (isinstance(payload.accepted_qty, str) and not payload.accepted_qty.strip()):
+        accepted = parse_quantity(payload.accepted_qty, uom_code, allow_zero=True, field_label="Accepted quantity")
     else:
-        if not (payload.discrepancy_type or "").strip() or not (payload.remarks or "").strip():
-            raise HTTPException(status_code=400, detail="A discrepancy type and explanation are required")
+        accepted = received if (payload.condition == "Good" and not payload.discrepancy_type) else Decimal("0")
+
+    if accepted > received:
+        raise HTTPException(status_code=400, detail="Accepted quantity cannot exceed physically received quantity")
+
+    if received == Decimal("0") and not (payload.discrepancy_type or "").strip():
+        raise HTTPException(status_code=400, detail="Explicit 0 receipt requires a discrepancy type (e.g., Not received) and explanation")
+
+    disputed_delta = pending_before - accepted
+    if disputed_delta > Decimal("0") or payload.condition != "Good" or (payload.discrepancy_type or "").strip():
+        disc_type = validate_meaningful_text(payload.discrepancy_type, "Discrepancy type", required=True, max_length=100)
+        remarks = validate_meaningful_text(payload.remarks, "Discrepancy explanation", required=True, max_length=1000)
         receipt_status = "Discrepancy - Under Review"
+    else:
+        disc_type = None
+        remarks = validate_meaningful_text(payload.remarks, "Remarks", required=False, max_length=1000)
+        receipt_status = "Acknowledged"
+
     now = utc_now_iso()
     receipt_id = await next_sequence_code("RCP", include_year=True, pad=5)
+    new_ack = prev_ack + accepted
+    new_disputed = disputed_delta if receipt_status != "Acknowledged" else Decimal("0")
+    new_pending = Decimal("0")
+
     event = {
-        "id": receipt_id, "issue_id": issue_id, "requirement_id": req["id"],
-        "recipient_id": current_user["id"], "recipient_name": current_user["full_name"],
-        "issued_qty": quantity, "received_qty": received,
-        "unit_of_measurement": issue.get("unit_of_measurement", req.get("unit_of_measurement", "")),
-        "condition": payload.condition, "discrepancy_type": payload.discrepancy_type,
-        "remarks": payload.remarks.strip(), "status": receipt_status, "created_at": now,
+        "id": receipt_id,
+        "issue_id": issue_id,
+        "requirement_id": req["id"],
+        "requirement_line_id": issue.get("requirement_line_id"),
+        "recipient_id": current_user["id"],
+        "recipient_name": current_user["full_name"],
+        "original_requester_id": req.get("requester_id"),
+        "issued_qty": dec_num(eff_issued, 3),
+        "received_qty": dec_num(received, 3),
+        "accepted_qty": dec_num(accepted, 3),
+        "disputed_qty": dec_num(new_disputed, 3),
+        "unit_of_measurement": uom_code,
+        "condition": payload.condition,
+        "discrepancy_type": disc_type,
+        "remarks": remarks,
+        "status": receipt_status,
+        "created_at": now,
     }
     await db["receipt_acknowledgements"].insert_one(event)
-    await db["stock_issues"].update_one({"id": issue_id}, {"$set": {
-        "receipt_status": "Acknowledged" if receipt_status == "Acknowledged" else "Discrepancy - Under Review",
-        "acknowledged_qty": received if receipt_status == "Acknowledged" else 0,
+
+    issue_updates = {
+        "receipt_status": receipt_status,
+        "acknowledged_qty": dec_num(new_ack, 3),
+        "pending_ack_qty": dec_num(new_pending, 3),
+        "disputed_qty": dec_num(new_disputed, 3),
         "receipt_ref": receipt_id,
-    }})
-    await log_audit(current_user, "INTERNAL_RECEIPT_REPORTED", "Requirements", "StockIssue", issue_id,
-                    new_value=event, reason=payload.remarks)
+        "last_receipt_at": now,
+    }
+    discrepancy_id = None
+    if receipt_status != "Acknowledged":
+        discrepancy_id = await next_sequence_code("DSC", include_year=True, pad=5)
+        await db["receipt_discrepancies"].insert_one({
+            "id": discrepancy_id,
+            "issue_id": issue_id,
+            "receipt_id": receipt_id,
+            "requirement_id": req["id"],
+            "requirement_line_id": issue.get("requirement_line_id"),
+            "store_id": issue.get("store_id"),
+            "item_id": issue.get("item_id"),
+            "item_name": issue.get("item_name"),
+            "unit_of_measurement": uom_code,
+            "expected_qty": dec_num(pending_before, 3),
+            "reported_received_qty": dec_num(received, 3),
+            "accepted_qty": dec_num(accepted, 3),
+            "disputed_qty": dec_num(new_disputed, 3),
+            "discrepancy_type": disc_type,
+            "condition": payload.condition,
+            "reason": remarks,
+            "reported_by_id": current_user["id"],
+            "reported_by_name": current_user["full_name"],
+            "status": "Open",
+            "created_at": now,
+        })
+        issue_updates["open_discrepancy_id"] = discrepancy_id
+
+    await db["stock_issues"].update_one({"id": issue_id}, {"$set": issue_updates, "$inc": {"version": 1}})
+    await _sync_requirement_receipt_state(db, req["id"], now)
+
+    await log_audit(
+        current_user, "INTERNAL_RECEIPT_REPORTED", "Requirements", "StockIssue", issue_id,
+        new_value=event, reason=remarks,
+    )
     if receipt_status != "Acknowledged":
         await create_notification(
             title=f"Receipt discrepancy reported: {req['id']}",
-            message=f"The recipient reported a discrepancy for issue {issue_id}. Store review is required.",
-            category="Requirements", severity="warning",
+            message=f"Discrepancy ({disc_type}, qty {dec_num(new_disputed, 3)} {uom_code}) reported for issue {issue_id}. Store review required.",
+            category="Receipt",
+            severity="warning",
             target_roles=["Store Manager", "Management/Admin"],
-            entity_type="StockIssue", entity_id=issue_id, action_url="/requirements",
+            entity_type="StockIssue",
+            entity_id=issue_id,
+            action_url="/requirements?receipt=disputed",
         )
-        await db["requirements"].update_one({"id": req["id"]}, {"$set": {"receipt_status": "Discrepancy - Under Review"}})
-    else:
-        pending = await db["stock_issues"].count_documents({
-            "reference_type": "Requirement", "reference_id": req["id"],
-            "receipt_status": {"$ne": "Acknowledged"},
-        })
-        if pending == 0 and float(req.get("outstanding_qty", 0)) == 0:
-            await db["requirements"].update_one({"id": req["id"]}, {"$set": {
-                "status": "Fulfilled", "receipt_status": "Acknowledged", "updated_at": now,
-            }})
-    return {"receipt_id": receipt_id, "status": receipt_status, "stock_changed": False}
+    elif issue.get("alternate_recipient_id") and req.get("requester_id") != current_user.get("id"):
+        await create_notification(
+            title=f"Alternate receipt confirmed: {req['id']}",
+            message=f"{current_user['full_name']} confirmed receipt of {dec_num(accepted, 3)} {uom_code} ({issue_id}).",
+            category="Receipt",
+            severity="info",
+            target_user_ids=[req["requester_id"]],
+            entity_type="StockIssue",
+            entity_id=issue_id,
+            action_url="/requirements",
+        )
+
+    resp = {
+        "receipt_id": receipt_id,
+        "discrepancy_id": discrepancy_id,
+        "status": receipt_status,
+        "acknowledged_qty": dec_num(new_ack, 3),
+        "disputed_qty": dec_num(new_disputed, 3),
+        "pending_ack_qty": dec_num(new_pending, 3),
+        "stock_changed": False,
+    }
+    await save_idempotency(
+        db, actor_id=current_user["id"], action="acknowledge_receipt",
+        resource_id=issue_id, idempotency_key=idem_key, payload=payload.model_dump(), response=resp,
+    )
+    return resp
+
+
+@router.put("/issues/{issue_id}/discrepancy")
+@transactional
+async def review_receipt_discrepancy(
+    issue_id: str,
+    payload: DiscrepancyReview,
+    current_user: Dict[str, Any] = Depends(require_roles(["Store Manager", "Management/Admin", "Principal", "System Administrator"])),
+):
+    """Investigate and resolve a receipt discrepancy per §5.10D."""
+    allowed_actions = {
+        "request_reconfirmation",
+        "resolve_found_delivered",
+        "resolve_corrective_reversal",
+        "keep_open",
+    }
+    if payload.action not in allowed_actions:
+        raise HTTPException(status_code=400, detail=f"Action must be one of: {', '.join(sorted(allowed_actions))}")
+    remarks = validate_meaningful_text(payload.remarks, "Review remarks", required=True, max_length=1000)
+
+    db = get_db()
+    issue = await db["stock_issues"].find_one({"id": issue_id, "receipt_status": "Discrepancy - Under Review"})
+    if not issue:
+        raise HTTPException(status_code=404, detail="Open receipt discrepancy not found")
+    req = await db["requirements"].find_one({"id": issue.get("reference_id")})
+    if not req:
+        raise HTTPException(status_code=404, detail="Requirement not found")
+    await _require_requirement_access(db, current_user, req)
+
+    roles = set(get_effective_roles(current_user))
+    is_resolver = bool(roles.intersection({"Management/Admin", "Principal", "System Administrator"}))
+    if payload.action in {"resolve_found_delivered", "resolve_corrective_reversal"} and not is_resolver:
+        raise HTTPException(
+            status_code=403,
+            detail="Only an independently authorized resolver (Management/Admin, Principal, System Administrator) may resolve or reverse stock for a discrepancy",
+        )
+    if payload.action == "request_reconfirmation" and "Store Manager" in roles and not is_resolver:
+        await require_store_access(db, current_user, issue.get("store_id", ""))
+
+    now = utc_now_iso()
+    uom_code = issue.get("unit_of_measurement", "Nos")
+    disputed_qty = dec(issue.get("disputed_qty", 0))
+    eff_issued = dec(issue.get("effective_issued_qty", issue.get("quantity", 0)))
+    ack_qty = dec(issue.get("acknowledged_qty", 0))
+    stock_changed = False
+    reversal_txn_id = None
+
+    if payload.action == "request_reconfirmation":
+        new_receipt_status = "Awaiting Acknowledgement"
+        new_pending = disputed_qty
+        new_disputed = Decimal("0")
+        new_eff = eff_issued
+        disc_status = "Open"
+    elif payload.action == "keep_open":
+        new_receipt_status = "Discrepancy - Under Review"
+        new_pending = dec(issue.get("pending_ack_qty", 0))
+        new_disputed = disputed_qty
+        new_eff = eff_issued
+        disc_status = "Open"
+    elif payload.action == "resolve_found_delivered":
+        # Missing goods physically confirmed later without moving stock again
+        new_receipt_status = "Awaiting Acknowledgement"
+        new_pending = disputed_qty
+        new_disputed = Decimal("0")
+        new_eff = eff_issued
+        disc_status = "Pending Recipient Reconfirmation"
+    else:  # resolve_corrective_reversal
+        rev_qty = disputed_qty if payload.quantity is None else parse_quantity(payload.quantity, uom_code, field_label="Reversal quantity")
+        if rev_qty > disputed_qty:
+            raise HTTPException(status_code=409, detail=f"Reversal quantity ({dec_num(rev_qty, 3)}) cannot exceed disputed quantity ({dec_num(disputed_qty, 3)})")
+        txn = await post_stock_ledger(
+            item_id=issue["item_id"],
+            store_id=issue["store_id"],
+            txn_type="ISSUE_REVERSAL",
+            qty_delta=rev_qty,
+            actor=current_user,
+            reference_type="ReceiptDiscrepancy",
+            reference_id=issue.get("open_discrepancy_id") or issue_id,
+            remarks=f"Authorized corrective reversal for {issue_id}: {remarks}",
+            extra={"issue_id": issue_id, "evidence_ref": payload.evidence_ref or ""},
+        )
+        stock_changed = True
+        reversal_txn_id = txn["id"]
+        new_eff = eff_issued - rev_qty
+        new_disputed = disputed_qty - rev_qty
+        new_pending = Decimal("0")
+        if new_disputed > 0:
+            new_receipt_status = "Discrepancy - Under Review"
+            disc_status = "Open"
+        else:
+            new_receipt_status = "Acknowledged"
+            disc_status = "Resolved"
+
+    history = list(issue.get("discrepancy_reviews") or [])
+    review_entry = {
+        "actor_id": current_user["id"],
+        "actor_name": current_user["full_name"],
+        "action": payload.action,
+        "remarks": remarks,
+        "evidence_ref": payload.evidence_ref or "",
+        "reversal_txn_id": reversal_txn_id,
+        "timestamp": now,
+    }
+    history.append(review_entry)
+
+    await db["stock_issues"].update_one(
+        {"id": issue_id},
+        {
+            "$set": {
+                "receipt_status": new_receipt_status,
+                "effective_issued_qty": dec_num(new_eff, 3),
+                "acknowledged_qty": dec_num(ack_qty, 3),
+                "pending_ack_qty": dec_num(new_pending, 3),
+                "disputed_qty": dec_num(new_disputed, 3),
+                "discrepancy_reviews": history,
+            },
+            "$inc": {"version": 1},
+        },
+    )
+    if issue.get("open_discrepancy_id"):
+        await db["receipt_discrepancies"].update_one(
+            {"id": issue["open_discrepancy_id"]},
+            {"$set": {
+                "status": disc_status,
+                "resolved_by_id": current_user["id"],
+                "resolved_by_name": current_user["full_name"],
+                "resolution_action": payload.action,
+                "resolution_remarks": remarks,
+                "reversal_txn_id": reversal_txn_id,
+                "updated_at": now,
+            }},
+        )
+
+    await _sync_requirement_receipt_state(db, req["id"], now)
+    await db["requirements"].update_one(
+        {"id": req["id"]},
+        {"$push": {"timeline": {
+            "status": new_receipt_status,
+            "actor": current_user["full_name"],
+            "timestamp": now,
+            "note": f"Discrepancy action '{payload.action}' on {issue_id}: {remarks}" + (f" (Ledger ref: {reversal_txn_id})" if reversal_txn_id else ""),
+        }}},
+    )
+    await log_audit(current_user, "RECEIPT_DISCREPANCY_REVIEWED", "Requirements", "StockIssue", issue_id, new_value=review_entry, reason=remarks)
+    target_uid = issue.get("alternate_recipient_id") or issue.get("issued_to_id") or req["requester_id"]
+    await create_notification(
+        title=f"Discrepancy update for {req['id']}",
+        message=f"Issue {issue_id} discrepancy updated ({payload.action}). Status: {new_receipt_status}.",
+        category="Receipt",
+        severity="warning" if new_receipt_status != "Acknowledged" else "info",
+        target_user_ids=[target_uid],
+        entity_type="StockIssue",
+        entity_id=issue_id,
+        action_url="/requirements?receipt=pending" if new_receipt_status == "Awaiting Acknowledgement" else "/requirements",
+    )
+    return {
+        "issue_id": issue_id,
+        "status": new_receipt_status,
+        "effective_issued_qty": dec_num(new_eff, 3),
+        "disputed_qty": dec_num(new_disputed, 3),
+        "pending_ack_qty": dec_num(new_pending, 3),
+        "reversal_txn_id": reversal_txn_id,
+        "stock_changed": stock_changed,
+    }

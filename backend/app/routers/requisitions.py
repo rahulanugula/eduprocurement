@@ -5,7 +5,14 @@ from pydantic import BaseModel
 
 from app.core.audit import create_notification, get_config_value, log_audit, next_sequence_code, utc_now_iso
 from app.core.database import get_db
-from app.core.security import enforce_segregation_of_duties, get_current_user, require_roles
+from app.core.security import (
+    enforce_segregation_of_duties,
+    get_current_user,
+    get_effective_roles,
+    get_user_assigned_departments,
+    require_phase1_pr_enabled,
+    require_roles,
+)
 from app.routers.budgets import _recompute_budget, post_budget_txn
 
 router = APIRouter(prefix="/api/requisitions", tags=["Purchase Requisitions"])
@@ -168,9 +175,9 @@ async def list_requisitions(
         filt["status"] = status
     if department_id:
         filt["department_id"] = department_id
-    roles = set(current_user.get("roles") or [current_user.get("role")])
+    roles = set(get_effective_roles(current_user))
     if "Department Head (HOD)" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Procurement Officer", "Finance Officer"}):
-        assigned = list(set(current_user.get("department_ids") or []) | ({current_user["department_id"]} if current_user.get("department_id") else set()))
+        assigned = list(get_user_assigned_departments(current_user))
         filt["department_id"] = {"$in": assigned}
     docs = await db["purchase_requisitions"].find(filt).sort("created_at", -1).to_list(500)
     for d in docs:
@@ -184,11 +191,9 @@ async def get_requisition(pr_id: str, current_user: Dict[str, Any] = Depends(req
     doc = await db["purchase_requisitions"].find_one({"id": pr_id})
     if not doc:
         raise HTTPException(status_code=404, detail="Purchase Requisition not found")
-    roles = set(current_user.get("roles") or [current_user.get("role")])
+    roles = set(get_effective_roles(current_user))
     if "Department Head (HOD)" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Procurement Officer", "Finance Officer"}):
-        assigned = set(current_user.get("department_ids") or [])
-        if current_user.get("department_id"):
-            assigned.add(current_user["department_id"])
+        assigned = get_user_assigned_departments(current_user)
         if doc.get("department_id") not in assigned:
             raise HTTPException(status_code=404, detail="Purchase Requisition not found")
     doc.pop("_id", None)
@@ -202,6 +207,7 @@ async def create_requisition(
         require_roles(["Procurement Officer", "Department Head (HOD)", "Store Manager", "Principal", "Management/Admin", "System Administrator"])
     ),
 ):
+    require_phase1_pr_enabled()
     if not payload.items:
         raise HTTPException(status_code=400, detail="Purchase Requisition must include at least one line item")
 
@@ -395,6 +401,7 @@ async def review_requisition(
         require_roles(["Finance Officer", "Principal", "Management/Admin", "System Administrator"])
     ),
 ):
+    require_phase1_pr_enabled()
     db = get_db()
     pr = await db["purchase_requisitions"].find_one({"id": pr_id})
     if not pr:

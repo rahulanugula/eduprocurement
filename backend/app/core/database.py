@@ -4,7 +4,10 @@ import json
 import logging
 import re
 import uuid
+from contextlib import asynccontextmanager
 from datetime import date, datetime
+from decimal import Decimal
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -19,6 +22,8 @@ logger = logging.getLogger("eduprocure.db")
 def _serialize_value(v: Any) -> Any:
     if isinstance(v, (datetime, date)):
         return v.isoformat()
+    if isinstance(v, Decimal):
+        return float(v)
     if isinstance(v, dict):
         return {k: _serialize_value(val) for k, val in v.items()}
     if isinstance(v, list):
@@ -515,3 +520,23 @@ def get_db() -> Any:
     if db_manager.db is None:
         raise RuntimeError("Database is not initialized")
     return db_manager.db
+
+
+@asynccontextmanager
+async def transaction_scope(database: Any):
+    """Use a database transaction when the configured adapter supports one."""
+    transaction = getattr(database, "transaction", None)
+    if transaction is None:
+        yield
+        return
+    async with transaction():
+        yield
+
+
+def transactional(func):
+    """Wrap an async write route in the configured database transaction."""
+    @wraps(func)
+    async def wrapped(*args: Any, **kwargs: Any):
+        async with transaction_scope(get_db()):
+            return await func(*args, **kwargs)
+    return wrapped

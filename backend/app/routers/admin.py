@@ -1,6 +1,7 @@
 import uuid
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 from pathlib import Path
 from pydantic import BaseModel
 
@@ -13,9 +14,38 @@ from app.core.security import (
     get_current_user,
     get_password_hash,
     require_roles,
+    can_view_requirement,
+    get_effective_roles,
+    get_user_assigned_departments,
+    is_pure_requester,
 )
+from app.core.validation import validate_meaningful_text, validate_uploaded_file_bytes
 
 router = APIRouter(prefix="/api/admin", tags=["Administration & Governance"])
+uploads_router = APIRouter(prefix="/uploads", tags=["Attachments"])
+
+
+async def validate_requirement_attachments(
+    db: Any,
+    attachments: List[Dict[str, Any]],
+    current_user: Dict[str, Any],
+    existing_attachments: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    existing_urls = {file.get("url") for file in (existing_attachments or []) if file.get("url")}
+    elevated = bool(set(get_effective_roles(current_user)).intersection({"System Administrator", "Management/Admin"}))
+    for file in attachments:
+        url = file.get("url")
+        if url in existing_urls:
+            continue
+        stored_name = Path(url or "").name
+        file_id = file.get("file_id")
+        if not stored_name or url != f"/uploads/{stored_name}" or not file_id:
+            raise HTTPException(status_code=400, detail="Each attachment must reference a valid uploaded file")
+        record = await db["uploaded_files"].find_one({"id": file_id, "stored_name": stored_name})
+        if not record:
+            raise HTTPException(status_code=400, detail="An attachment upload could not be verified")
+        if record.get("uploaded_by_id") != current_user.get("id") and not elevated:
+            raise HTTPException(status_code=403, detail="You may attach only files uploaded by your account")
 
 
 class UserCreate(BaseModel):
@@ -98,7 +128,9 @@ async def list_roles(current_user: Dict[str, Any] = Depends(get_current_user)):
 
 
 @router.get("/users")
-async def list_users(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def list_users(
+    current_user: Dict[str, Any] = Depends(require_roles(["System Administrator", "Management/Admin", "Principal"])),
+):
     db = get_db()
     users = await db["users"].find({}).sort("full_name", 1).to_list(200)
     res = []
@@ -208,7 +240,16 @@ async def update_user(
 @router.get("/departments")
 async def list_departments(current_user: Dict[str, Any] = Depends(get_current_user)):
     db = get_db()
-    docs = await db["departments"].find({}).sort("name", 1).to_list(100)
+    roles = set(get_effective_roles(current_user))
+    filt: Dict[str, Any] = {}
+    if not roles.intersection({
+        "System Administrator", "Management/Admin", "Principal",
+        "Procurement Officer", "Finance Officer", "Store Manager",
+        "Asset Manager", "Contract Manager",
+    }):
+        assigned = list(get_user_assigned_departments(current_user))
+        filt["id"] = {"$in": assigned} if assigned else "__none__"
+    docs = await db["departments"].find(filt).sort("name", 1).to_list(100)
     for d in docs:
         d.pop("_id", None)
     return docs
@@ -242,7 +283,11 @@ async def create_department(
 
 
 @router.get("/configurations")
-async def list_configurations(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def list_configurations(
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["System Administrator", "Management/Admin", "Principal", "Finance Officer", "Procurement Officer"])
+    ),
+):
     db = get_db()
     docs = await db["system_configurations"].find({}).to_list(100)
     for d in docs:
@@ -282,8 +327,15 @@ async def update_configuration(
 
 @router.get("/delegations")
 async def list_delegations(current_user: Dict[str, Any] = Depends(get_current_user)):
+    if is_pure_requester(current_user):
+        raise HTTPException(status_code=403, detail="Delegations are not available for requester accounts")
     db = get_db()
-    docs = await db["delegations"].find({}).sort("created_at", -1).to_list(100)
+    roles = set(get_effective_roles(current_user))
+    filt: Dict[str, Any] = {}
+    if not roles.intersection({"System Administrator", "Management/Admin", "Principal"}):
+        uid = current_user["id"]
+        filt = {"$or": [{"delegator_id": uid}, {"delegate_id": uid}]}
+    docs = await db["delegations"].find(filt).sort("created_at", -1).to_list(100)
     for d in docs:
         d.pop("_id", None)
     return docs
@@ -294,6 +346,8 @@ async def create_delegation(
     payload: DelegationCreate,
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
+    if is_pure_requester(current_user):
+        raise HTTPException(status_code=403, detail="Requester accounts cannot delegate roles")
     db = get_db()
     delegate = await db["users"].find_one({"id": payload.delegate_id})
     if not delegate:
@@ -302,6 +356,10 @@ async def create_delegation(
         raise HTTPException(status_code=400, detail="Cannot delegate approval authority to yourself")
     if payload.delegated_role not in ALL_ROLES:
         raise HTTPException(status_code=400, detail="Invalid role")
+    actor_roles = set(get_effective_roles(current_user))
+    if not actor_roles.intersection({"System Administrator", "Management/Admin"}) and payload.delegated_role not in actor_roles:
+        raise HTTPException(status_code=403, detail="You may only delegate a role you currently hold")
+    reason = validate_meaningful_text(payload.reason, "Delegation reason", required=True, max_length=500)
 
     del_id = f"DEL-{uuid.uuid4().hex[:8].upper()}"
     doc = {
@@ -352,8 +410,14 @@ async def revoke_delegation(del_id: str, current_user: Dict[str, Any] = Depends(
 
 @router.get("/conflict-of-interest")
 async def list_coi(current_user: Dict[str, Any] = Depends(get_current_user)):
+    if is_pure_requester(current_user):
+        raise HTTPException(status_code=403, detail="Conflict-of-interest records are restricted")
     db = get_db()
-    docs = await db["conflict_of_interest"].find({}).sort("declared_at", -1).to_list(100)
+    roles = set(get_effective_roles(current_user))
+    filt: Dict[str, Any] = {}
+    if not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Finance Officer", "Procurement Officer"}):
+        filt["user_id"] = current_user["id"]
+    docs = await db["conflict_of_interest"].find(filt).sort("declared_at", -1).to_list(100)
     for d in docs:
         d.pop("_id", None)
     return docs
@@ -361,7 +425,12 @@ async def list_coi(current_user: Dict[str, Any] = Depends(get_current_user)):
 
 @router.post("/conflict-of-interest")
 async def create_coi(payload: COICreate, current_user: Dict[str, Any] = Depends(get_current_user)):
+    if is_pure_requester(current_user):
+        raise HTTPException(status_code=403, detail="Conflict-of-interest declarations are restricted")
     db = get_db()
+    roles = set(get_effective_roles(current_user))
+    if payload.user_id != current_user["id"] and not roles.intersection({"System Administrator", "Management/Admin", "Principal"}):
+        raise HTTPException(status_code=403, detail="You may only submit a COI declaration for yourself")
     target_user = await db["users"].find_one({"id": payload.user_id})
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -386,8 +455,14 @@ async def create_coi(payload: COICreate, current_user: Dict[str, Any] = Depends(
 
 @router.get("/exceptions")
 async def list_exceptions(current_user: Dict[str, Any] = Depends(get_current_user)):
+    if is_pure_requester(current_user):
+        raise HTTPException(status_code=403, detail="Governance exceptions are restricted")
     db = get_db()
-    docs = await db["exceptions"].find({}).sort("created_at", -1).to_list(200)
+    roles = set(get_effective_roles(current_user))
+    filt: Dict[str, Any] = {}
+    if not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Finance Officer", "Procurement Officer"}):
+        filt["requested_by_id"] = current_user["id"]
+    docs = await db["exceptions"].find(filt).sort("created_at", -1).to_list(200)
     for d in docs:
         d.pop("_id", None)
     return docs
@@ -395,6 +470,8 @@ async def list_exceptions(current_user: Dict[str, Any] = Depends(get_current_use
 
 @router.post("/exceptions")
 async def create_exception(payload: ExceptionCreate, current_user: Dict[str, Any] = Depends(get_current_user)):
+    if is_pure_requester(current_user):
+        raise HTTPException(status_code=403, detail="Requester accounts cannot log governance exceptions")
     db = get_db()
     exc_id = await next_sequence_code("EXC", include_year=False, pad=4)
     doc = {
@@ -491,14 +568,18 @@ async def upload_file(
     file: UploadFile = File(...),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    safe_name = Path(file.filename or "attachment.bin").name.replace(" ", "_")
+    content = await file.read()
+    safe_name = validate_uploaded_file_bytes(file.filename or "", content)
     file_id = uuid.uuid4().hex[:10]
     stored_name = f"{file_id}_{safe_name}"
     dest = Path(settings.UPLOAD_DIR) / stored_name
-    content = await file.read()
-    if len(content) > 15 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File size exceeds 15 MB limit")
+    dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(content)
+    await get_db()["uploaded_files"].insert_one({
+        "id": file_id, "stored_name": stored_name, "filename": safe_name,
+        "uploaded_by_id": current_user["id"], "uploaded_by": current_user["full_name"],
+        "size": len(content), "created_at": utc_now_iso(),
+    })
     return {
         "file_id": file_id,
         "filename": safe_name,
@@ -507,3 +588,54 @@ async def upload_file(
         "uploaded_by": current_user["full_name"],
         "uploaded_at": utc_now_iso(),
     }
+
+
+@uploads_router.get("/{stored_name}")
+async def download_attachment(stored_name: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    safe_name = Path(stored_name).name
+    if safe_name != stored_name or not safe_name:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    path = (Path(settings.UPLOAD_DIR) / safe_name).resolve()
+    root = Path(settings.UPLOAD_DIR).resolve()
+    if path.parent != root or not path.is_file():
+        raise HTTPException(status_code=404, detail="Attachment not found")
+
+    db = get_db()
+    attachment_url = f"/uploads/{safe_name}"
+    upload_record = await db["uploaded_files"].find_one({"stored_name": safe_name})
+    roles = set(get_effective_roles(current_user))
+    uid = current_user.get("id")
+    if upload_record and upload_record.get("uploaded_by_id") == uid:
+        return FileResponse(path, filename=safe_name)
+
+    found = False
+    for collection_name in ("requirements", "purchase_requisitions", "goods_receipts", "rfqs", "invoices"):
+        document = await db[collection_name].find_one({"attachments.url": attachment_url})
+        if not document:
+            continue
+        if collection_name == "requirements":
+            allowed = can_view_requirement(current_user, document)
+            if allowed and "Store Manager" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Department Head (HOD)"}):
+                try:
+                    from app.routers.requirements import _require_requirement_access
+                    await _require_requirement_access(db, current_user, document)
+                except HTTPException:
+                    allowed = False
+        elif collection_name == "purchase_requisitions":
+            allowed_roles = {"Procurement Officer", "Department Head (HOD)", "Store Manager", "Principal", "Management/Admin", "Finance Officer", "System Administrator"}
+            allowed = bool(roles.intersection(allowed_roles))
+            if allowed and "Department Head (HOD)" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Procurement Officer", "Finance Officer"}):
+                assigned = get_user_assigned_departments(current_user)
+                allowed = document.get("department_id") in assigned
+        elif collection_name == "goods_receipts":
+            allowed = bool(roles.intersection({"Store Manager", "Procurement Officer", "Finance Officer", "Asset Manager", "Principal", "Management/Admin", "System Administrator"}))
+        elif collection_name == "rfqs":
+            allowed = bool(roles.intersection({"Procurement Officer", "Technical Evaluator", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"}))
+        else:  # invoices
+            allowed = bool(roles.intersection({"Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"}))
+        if allowed:
+            found = True
+            break
+    if not found:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    return FileResponse(path, filename=safe_name)

@@ -13,13 +13,13 @@ import {
   ClipboardCheck,
   ClipboardList,
   FileCheck2,
-  FileSpreadsheet,
   FileText,
   Landmark,
   LayoutDashboard,
   LogOut,
   Menu,
   PackageCheck,
+  RotateCcw,
   Scale,
   Settings,
   ShieldAlert,
@@ -52,8 +52,16 @@ const NAV_ITEMS = [
   { to: '/settings', label: 'System Settings', icon: Settings, mod: 'settings' },
 ]
 
+const REQUESTER_NAV_ITEMS = [
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard },
+  { to: '/requirements', label: 'My Requirements', icon: ClipboardList },
+  { to: '/inventory', label: 'Item Catalogue', icon: Boxes },
+  { to: '/requirements?receipt=pending', label: 'Acknowledge Receipt', icon: ClipboardCheck },
+  { to: '/inventory?tab=issues&custody=returnable', label: 'My Returnable Items', icon: RotateCcw },
+]
+
 export default function Layout() {
-  const { user, logout, hasModule, hasRole } = useAuth()
+  const { user, logout, hasModule } = useAuth()
   const navigate = useNavigate()
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [notifOpen, setNotifOpen] = useState(false)
@@ -90,15 +98,14 @@ export default function Layout() {
     } catch {}
   }
 
-  const isRequester = hasRole('Requester')
-  const visibleNav = NAV_ITEMS.filter((item) => {
-    if (isRequester && (item.to === '/assets' || item.to === '/planning')) return false
-    return hasModule(item.mod) || (item.altMod && hasModule(item.altMod))
-  })
+  const userRoles = user?.roles || (user?.role ? [user.role] : [])
+  const isPureRequester = userRoles.length > 0 && userRoles.every((r) => r === 'Requester')
+  const visibleNav = isPureRequester
+    ? REQUESTER_NAV_ITEMS
+    : NAV_ITEMS.filter((item) => hasModule(item.mod) || (item.altMod && hasModule(item.altMod)))
 
   return (
     <div className="min-h-screen flex bg-slate-50">
-      {/* Mobile overlay */}
       {sidebarOpen && (
         <div
           className="fixed inset-0 z-30 bg-slate-900/50 lg:hidden"
@@ -106,7 +113,6 @@ export default function Layout() {
         />
       )}
 
-      {/* Sidebar */}
       <aside
         className={`fixed inset-y-0 left-0 z-40 w-64 bg-slate-900 text-slate-100 flex flex-col transition-transform duration-200 lg:static lg:translate-x-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
@@ -119,22 +125,27 @@ export default function Layout() {
             </div>
             <div>
               <h1 className="text-base font-bold tracking-tight text-white">EduProcure</h1>
-              <p className="text-[11px] text-slate-400">Prakriti School ERP</p>
+              <p className="text-[11px] text-slate-400">Prakriti School</p>
             </div>
           </div>
-          <button onClick={() => setSidebarOpen(false)} className="lg:hidden text-slate-400 hover:text-white">
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            onClick={() => setSidebarOpen(false)}
+            className="lg:hidden text-slate-400 hover:text-white"
+          >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
+        <nav aria-label="Main navigation" className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
           {visibleNav.map((item) => {
             const Icon = item.icon
             return (
               <NavLink
                 key={item.to}
                 to={item.to}
-                end={item.to === '/'}
+                end={item.to === '/' || item.to === '/requirements' || item.to === '/inventory'}
                 onClick={() => setSidebarOpen(false)}
                 className={({ isActive }) =>
                   `flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
@@ -157,6 +168,7 @@ export default function Layout() {
             <p className="text-[11px] text-brand-300 truncate">{user?.role}</p>
             <p className="text-[11px] text-slate-400 truncate mt-0.5">{user?.department_name || 'Campus Wide'}</p>
             <button
+              type="button"
               onClick={() => {
                 logout()
                 navigate('/login')
@@ -170,21 +182,28 @@ export default function Layout() {
         </div>
       </aside>
 
-      {/* Main content */}
       <div className="flex-1 flex flex-col min-w-0">
         <header className="sticky top-0 z-20 h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <button
+              type="button"
+              aria-label="Open navigation menu"
               onClick={() => setSidebarOpen(true)}
               className="lg:hidden rounded-lg p-2 text-slate-600 hover:bg-slate-100"
             >
               <Menu className="h-5 w-5" />
             </button>
             <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500">
-              <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2.5 py-0.5 text-amber-800 font-medium">
-                <Activity className="h-3 w-3" />
-                Rule Active: Stock Check Mandatory Before Purchase
-              </span>
+              {isPureRequester ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-brand-50 border border-brand-200 px-2.5 py-0.5 text-brand-800 font-medium">
+                  School Resource Requests — Phase 1
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2.5 py-0.5 text-amber-800 font-medium">
+                  <Activity className="h-3 w-3" />
+                  Phase 1: Internal Stock Fulfilment (No PR)
+                </span>
+              )}
               {user?.is_demo && (
                 <span className="inline-flex items-center rounded-full bg-slate-100 border border-slate-200 px-2.5 py-0.5 text-slate-600 font-medium">
                   Demo Environment
@@ -195,9 +214,11 @@ export default function Layout() {
 
           <div className="flex items-center gap-3 relative">
             <button
+              type="button"
+              aria-label={`Notifications, ${unreadCount} unread`}
+              aria-expanded={notifOpen}
               onClick={() => setNotifOpen(!notifOpen)}
               className="relative rounded-xl border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50 transition"
-              title="Notifications"
             >
               <Bell className="h-5 w-5" />
               {unreadCount > 0 && (
@@ -210,8 +231,9 @@ export default function Layout() {
             {notifOpen && (
               <div className="absolute right-0 top-12 w-80 sm:w-96 rounded-2xl border border-slate-200 bg-white shadow-2xl z-50 overflow-hidden">
                 <div className="flex items-center justify-between px-4 py-3 bg-slate-50 border-b border-slate-200">
-                  <span className="text-sm font-semibold text-slate-800">Role Notifications ({unreadCount} unread)</span>
+                  <span className="text-sm font-semibold text-slate-800">Notifications ({unreadCount} unread)</span>
                   <button
+                    type="button"
                     onClick={markAllRead}
                     className="text-xs text-brand-600 hover:underline flex items-center gap-1"
                   >
@@ -224,10 +246,11 @@ export default function Layout() {
                   ) : (
                     notifications.slice(0, 12).map((n) => (
                       <button
+                        type="button"
                         key={n.id}
                         onClick={() => markRead(n)}
                         className={`w-full text-left px-4 py-3 hover:bg-slate-50 transition ${
-                          n.is_read ? 'opacity-65' : 'bg-brand-50/30'
+                          n.is_read ? 'opacity-70' : 'bg-brand-50/30'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -245,6 +268,22 @@ export default function Layout() {
                           </span>
                         </div>
                         <p className="text-xs text-slate-600 mt-1 leading-snug">{n.message}</p>
+                        {n.current_label && (
+                          <div className="mt-1.5 flex items-center gap-2">
+                            <span
+                              className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                n.current_actionable
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-slate-100 text-slate-600 border border-slate-200'
+                              }`}
+                            >
+                              {n.current_label}
+                            </span>
+                            {!n.current_actionable && (
+                              <span className="text-[10px] text-slate-400">Historical event</span>
+                            )}
+                          </div>
+                        )}
                       </button>
                     ))
                   )}

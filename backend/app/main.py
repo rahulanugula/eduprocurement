@@ -1,7 +1,6 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from app.core.config import settings
 from app.core.database import db_manager
@@ -52,10 +51,9 @@ app.add_middleware(
 
 register_exception_handlers(app)
 
-app.mount("/uploads", StaticFiles(directory=settings.UPLOAD_DIR), name="uploads")
-
 app.include_router(auth.router)
 app.include_router(admin.router)
+app.include_router(admin.uploads_router)
 app.include_router(notifications.router)
 app.include_router(inventory.router)
 app.include_router(requirements.router)

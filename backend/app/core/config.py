@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
     UPLOAD_DIR: str = str(BASE_DIR / "uploads")
     DATA_DIR: str = str(BASE_DIR / "data" / "db")
+    PHASE1_PR_DISABLED: bool = True
+    SCHOOL_TIMEZONE: str = "Asia/Kolkata"
+    MAX_REQUIRED_BY_DAYS: int = 730
+    MAX_REQUIREMENT_LINES: int = 50
 
     @property
     def cors_origin_list(self) -> List[str]:

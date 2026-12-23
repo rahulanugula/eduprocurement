@@ -97,6 +97,18 @@ def get_effective_roles(user: Dict[str, Any]) -> List[str]:
     primary = user.get("role")
     if primary and primary not in roles:
         roles.insert(0, primary)
+    for d in user.get("active_delegations") or []:
+        d_role = d.get("delegated_role")
+        if d_role and d_role not in roles:
+            roles.append(d_role)
+    return roles
+
+
+def get_base_roles(user: Dict[str, Any]) -> List[str]:
+    roles = list(user.get("roles") or [])
+    primary = user.get("role")
+    if primary and primary not in roles:
+        roles.insert(0, primary)
     return roles
 
 
@@ -107,29 +119,55 @@ def user_has_any_role(user: Dict[str, Any], allowed_roles: List[str]) -> bool:
     return bool(roles.intersection(allowed_roles))
 
 
+def is_pure_requester(user: Dict[str, Any]) -> bool:
+    """True only when user has no operational/management role beyond Requester."""
+    roles = set(get_effective_roles(user))
+    return roles == {"Requester"} or (bool(roles) and roles.issubset({"Requester"}))
+
+
 def is_requester(user: Dict[str, Any]) -> bool:
-    return "Requester" in get_effective_roles(user)
+    return is_pure_requester(user)
+
+
+def get_user_assigned_departments(user: Dict[str, Any]) -> set:
+    assigned = set(user.get("department_ids") or [])
+    if user.get("department_id"):
+        assigned.add(user["department_id"])
+    return {d for d in assigned if d}
 
 
 def can_view_requirement(user: Dict[str, Any], requirement: Dict[str, Any]) -> bool:
-    """Resource-level requirement scope; UI module visibility is not authorization."""
+    """Union resource-level requirement scope across all effective roles."""
     roles = set(get_effective_roles(user))
+    uid = user.get("id")
     if roles.intersection({"System Administrator", "Management/Admin", "Principal"}):
         return True
-    if "Requester" in roles:
-        return requirement.get("requester_id") == user.get("id")
     if "Department Head (HOD)" in roles:
-        assigned = set(user.get("department_ids") or [])
-        if user.get("department_id"):
-            assigned.add(user["department_id"])
-        return bool(requirement.get("department_id") and requirement["department_id"] in assigned)
+        assigned = get_user_assigned_departments(user)
+        if requirement.get("department_id") and requirement["department_id"] in assigned:
+            return True
     if "Store Manager" in roles:
-        return requirement.get("status") in {
+        if requirement.get("status") in {
             "Approved", "Stock Check", "Stock Reserved", "Partially Fulfilled",
             "Pending Stock", "Issued - Awaiting Acknowledgement",
-            "Receipt Discrepancy - Under Review",
-        }
+            "Receipt Discrepancy - Under Review", "Pending Classification",
+            "External / Service Pending", "Fulfilled", "Closed",
+        }:
+            return True
+    if "Requester" in roles:
+        if requirement.get("requester_id") == uid:
+            return True
+        if uid and uid in (requirement.get("designated_recipient_ids") or []):
+            return True
     return False
+
+
+def require_phase1_pr_enabled() -> None:
+    if settings.PHASE1_PR_DISABLED:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Phase 1 operates without Purchase Requisitions (PR). Creating or modifying PR or downstream purchasing records is disabled.",
+        )
 
 
 def require_requirement_scope(user: Dict[str, Any], requirement: Dict[str, Any]) -> None:
@@ -159,7 +197,9 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> Dict[str, Any
         raise HTTPException(status_code=403, detail="User account is inactive")
 
     user.pop("hashed_password", None)
-    # Attach active incoming delegations
+    # Attach active incoming delegations using school-local date / ISO comparison
+    from app.core.validation import school_today
+    today_str = school_today().isoformat()
     now_iso = datetime.now(timezone.utc).isoformat()
     delegations = await db["delegations"].find({
         "delegate_id": user_id,
@@ -167,9 +207,23 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> Dict[str, Any
     }).to_list(50)
     active_delegations = []
     for d in delegations:
-        if d.get("start_date", "") <= now_iso <= d.get("end_date", "9999"):
+        start = str(d.get("start_date", ""))
+        end = str(d.get("end_date", "9999-12-31"))
+        start_cmp = now_iso if "T" in start else today_str
+        end_cmp = now_iso if "T" in end else today_str
+        if start <= start_cmp and end_cmp <= end:
             active_delegations.append(d)
     user["active_delegations"] = active_delegations
+
+    # Merge any HOD department assignments from departments collection
+    hod_depts = await db["departments"].find({"hod_user_id": user_id, "is_active": {"$ne": False}}).to_list(50)
+    dept_ids = list(dict.fromkeys(
+        ([user["department_id"]] if user.get("department_id") else [])
+        + list(user.get("department_ids") or [])
+        + [d["id"] for d in hod_depts if d.get("id")]
+    ))
+    if dept_ids:
+        user["department_ids"] = dept_ids
     return user
 
 

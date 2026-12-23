@@ -5,7 +5,7 @@ from pydantic import BaseModel
 
 from app.core.audit import create_notification, log_audit, next_sequence_code, utc_now_iso
 from app.core.database import get_db
-from app.core.security import get_current_user, require_roles
+from app.core.security import get_current_user, require_phase1_pr_enabled, require_roles
 from app.routers.inventory import post_stock_ledger
 
 router = APIRouter(prefix="/api/receiving", tags=["Goods Receipt (GRN) & Inspection"])
@@ -87,6 +87,7 @@ async def create_grn(
         require_roles(["Store Manager", "Procurement Officer", "Department Head (HOD)", "Asset Manager", "System Administrator", "Management/Admin"])
     ),
 ):
+    require_phase1_pr_enabled()
     if not payload.items:
         raise HTTPException(status_code=400, detail="GRN must have at least one received line")
     db = get_db()

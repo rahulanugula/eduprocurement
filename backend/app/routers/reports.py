@@ -1,13 +1,20 @@
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 
-from app.core.audit import get_config_value
+from app.core.audit import get_config_value, log_audit
 from app.core.database import get_db
-from app.core.security import get_current_user, get_effective_roles, is_requester
+from app.core.security import (
+    can_view_requirement,
+    get_current_user,
+    get_effective_roles,
+    get_user_assigned_departments,
+    is_pure_requester,
+)
+from app.core.validation import dec, dec_num
 from app.routers.contracts import _enrich_contract_expiry
-from app.routers.inventory import _recompute_item_totals
+from app.routers.inventory import _recompute_item_totals, authorized_store_ids
+from app.routers.requirements import _safe_requirement_response
 from app.utils.exports import generate_excel_report, generate_pdf_report
 
 router = APIRouter(prefix="/api/reports", tags=["Dashboard, MIS & Reports"])
@@ -31,62 +38,205 @@ REPORT_CATALOG = [
     {"key": "audit-report", "name": "Governance & Audit Trail Report", "module": "Governance & Audit"},
 ]
 
+REPORT_ALLOWED_ROLES: Dict[str, Set[str]] = {
+    "requirements": {"Department Head (HOD)", "Store Manager", "Procurement Officer", "Principal", "Management/Admin", "System Administrator"},
+    "requisitions": {"Department Head (HOD)", "Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "rfqs": {"Procurement Officer", "Technical Evaluator", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "vendor-comparison": {"Procurement Officer", "Technical Evaluator", "Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "purchase-orders": {"Procurement Officer", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "grns": {"Store Manager", "Procurement Officer", "Finance Officer", "Asset Manager", "Principal", "Management/Admin", "System Administrator"},
+    "inventory": {"Store Manager", "Procurement Officer", "Asset Manager", "Principal", "Management/Admin", "System Administrator"},
+    "stock-movements": {"Store Manager", "Asset Manager", "Principal", "Management/Admin", "System Administrator"},
+    "invoices": {"Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "payments": {"Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "department-expenditure": {"Department Head (HOD)", "Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "budget-utilization": {"Department Head (HOD)", "Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "vendor-performance": {"Procurement Officer", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "asset-register": {"Asset Manager", "Store Manager", "Principal", "Management/Admin", "System Administrator"},
+    "contract-expiry": {"Contract Manager", "Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+    "audit-report": {"Finance Officer", "Principal", "Management/Admin", "System Administrator"},
+}
+
+GLOBAL_REPORT_ROLES = {"Principal", "Management/Admin", "System Administrator"}
+
+
+def _can_access_report(user: Dict[str, Any], report_key: str) -> bool:
+    if is_pure_requester(user):
+        return False
+    allowed = REPORT_ALLOWED_ROLES.get(report_key)
+    if not allowed:
+        return False
+    return bool(set(get_effective_roles(user)).intersection(allowed))
+
+
+def _issue_visible_to_recipient(issue: Dict[str, Any], uid: str, own_req_ids: Set[str]) -> bool:
+    alt = issue.get("alternate_recipient_id")
+    if alt:
+        return alt == uid
+    if issue.get("issued_to_id") == uid:
+        return True
+    return issue.get("reference_type") == "Requirement" and issue.get("reference_id") in own_req_ids
+
 
 @router.get("/catalog")
 async def get_report_catalog(current_user: Dict[str, Any] = Depends(get_current_user)):
-    if is_requester(current_user):
+    if is_pure_requester(current_user):
         return []
-    return REPORT_CATALOG
+    return [r for r in REPORT_CATALOG if _can_access_report(current_user, r["key"])]
 
 
 @router.get("/dashboard")
 async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_user)):
     db = get_db()
-    if is_requester(current_user) and not set(get_effective_roles(current_user)).intersection({"System Administrator", "Management/Admin", "Principal"}):
-        own = await db["requirements"].find({"requester_id": current_user["id"]}).to_list(1000)
-        own_req_ids = [req["id"] for req in own]
-        issues = await db["stock_issues"].find({"reference_type": "Requirement", "reference_id": {"$in": own_req_ids}}).to_list(500) if own_req_ids else []
-        awaiting_receipt = sum(1 for issue in issues if issue.get("receipt_status") != "Acknowledged")
+    uid = current_user["id"]
+    if is_pure_requester(current_user):
+        own = await db["requirements"].find({"requester_id": uid}).sort("created_at", -1).to_list(1000)
+        own_req_ids = {req["id"] for req in own}
+        all_issues = await db["stock_issues"].find({
+            "$or": [
+                {"issued_to_id": uid},
+                {"alternate_recipient_id": uid},
+                {"reference_type": "Requirement", "reference_id": {"$in": list(own_req_ids)}},
+            ]
+        }).to_list(500) if (own_req_ids or uid) else []
+        issues = [iss for iss in all_issues if _issue_visible_to_recipient(iss, uid, own_req_ids)]
+
+        awaiting_receipt = sum(
+            1 for issue in issues
+            if issue.get("receipt_status") == "Awaiting Acknowledgement" or dec(issue.get("pending_ack_qty", 0)) > 0
+        )
+        receipt_discrepancies = sum(
+            1 for issue in issues
+            if issue.get("receipt_status") == "Discrepancy - Under Review" or dec(issue.get("disputed_qty", 0)) > 0
+        )
         returned = sum(1 for req in own if req.get("status") == "Returned for Modification")
         pending = sum(1 for req in own if req.get("status") in {"Submitted", "Under Review"})
-        ready = sum(1 for req in own if req.get("status") == "Stock Reserved")
+        ready = sum(
+            1 for req in own
+            if req.get("status") == "Stock Reserved"
+            or any(dec(line.get("reserved_qty", 0)) > 0 for line in req.get("lines") or [])
+        )
+        completed = sum(1 for req in own if req.get("status") in {"Fulfilled", "Closed"})
+        returnable = sum(
+            1 for issue in issues
+            if issue.get("is_returnable") and dec(issue.get("returned_qty", 0)) < dec(issue.get("quantity", 0))
+        )
+
         action_items = []
         for req in own:
             if req.get("status") == "Returned for Modification":
-                action_items.append({"type": "Action Required", "id": req["id"], "title": "Returned for correction", "route": f"/requirements?status=Returned%20for%20Modification"})
+                action_items.append({
+                    "type": "Action Required",
+                    "id": req["id"],
+                    "title": f"Returned for correction: {req.get('item_name', req['id'])}",
+                    "route": "/requirements?status=Returned%20for%20Modification",
+                })
+        for issue in issues:
+            if issue.get("receipt_status") == "Awaiting Acknowledgement" or dec(issue.get("pending_ack_qty", 0)) > 0:
+                action_items.append({
+                    "type": "Receipt",
+                    "id": issue["id"],
+                    "title": f"Confirm receipt of {issue.get('item_name', 'issued item')} ({issue.get('reference_id', '')})",
+                    "route": "/requirements?receipt=pending",
+                })
+            elif issue.get("receipt_status") == "Discrepancy - Under Review" or dec(issue.get("disputed_qty", 0)) > 0:
+                action_items.append({
+                    "type": "Discrepancy",
+                    "id": issue["id"],
+                    "title": f"Receipt discrepancy under review for {issue.get('item_name', 'issued item')}",
+                    "route": "/requirements?receipt=disputed",
+                })
+
+        recent_reqs = [_safe_requirement_response(r, current_user) for r in own[:5]]
         return {
-            "kpis": {"total_requirements": len(own), "pending_approvals": pending,
-                     "returned_for_modification": returned, "ready_for_collection": ready,
-                     "awaiting_receipt": awaiting_receipt,
-                     "receipt_discrepancies": sum(1 for issue in issues if issue.get("receipt_status") == "Discrepancy - Under Review")},
-            "charts": {}, "action_items": action_items[:12],
+            "kpis": {
+                "total_requirements": len(own),
+                "pending_approvals": pending,
+                "returned_for_modification": returned,
+                "action_required": returned + receipt_discrepancies,
+                "ready_for_collection": ready,
+                "awaiting_receipt": awaiting_receipt,
+                "receipt_discrepancies": receipt_discrepancies,
+                "completed_requirements": completed,
+                "returnable_custody": returnable,
+            },
+            "charts": {},
+            "action_items": action_items[:12],
+            "recent_requirements": recent_reqs,
         }
-    reqs = await db["requirements"].find({}).to_list(1000)
-    prs = await db["purchase_requisitions"].find({}).to_list(1000)
-    rfqs = await db["rfqs"].find({}).to_list(1000)
-    pos = await db["purchase_orders"].find({}).to_list(1000)
-    grns = await db["goods_receipts"].find({}).to_list(1000)
-    items = await db["inventory_items"].find({}).to_list(1000)
-    budgets = await db["budgets"].find({}).to_list(500)
-    invoices = await db["invoices"].find({}).to_list(1000)
-    payments = await db["payments"].find({}).to_list(1000)
-    vendors = await db["vendors"].find({}).to_list(500)
-    contracts = await db["contracts"].find({}).to_list(500)
-    assets = await db["fixed_assets"].find({}).to_list(1000)
-    exceptions = await db["exceptions"].find({}).to_list(500)
+
+    roles = set(get_effective_roles(current_user))
+    has_global = bool(roles.intersection(GLOBAL_REPORT_ROLES))
+    is_finance = "Finance Officer" in roles
+    is_procurement = "Procurement Officer" in roles
+    is_hod = "Department Head (HOD)" in roles
+    is_store = "Store Manager" in roles
+    assigned_depts = get_user_assigned_departments(current_user)
+    store_scope = await authorized_store_ids(db, current_user)
+
+    # Requirements scoped to role
+    all_reqs = await db["requirements"].find({}).to_list(1000)
+    reqs = [r for r in all_reqs if can_view_requirement(current_user, r)]
+
+    # Budgets & PRs scoped for HOD vs Finance/Procurement/Global
+    if has_global or is_finance or is_procurement:
+        budgets = await db["budgets"].find({}).to_list(500)
+        prs = await db["purchase_requisitions"].find({}).to_list(1000)
+    elif is_hod:
+        budgets = await db["budgets"].find({"department_id": {"$in": list(assigned_depts)}}).to_list(500) if assigned_depts else []
+        prs = await db["purchase_requisitions"].find({"department_id": {"$in": list(assigned_depts)}}).to_list(1000) if assigned_depts else []
+    else:
+        budgets = []
+        prs = []
+
+    if has_global or is_finance or is_procurement:
+        rfqs = await db["rfqs"].find({}).to_list(1000)
+        pos = await db["purchase_orders"].find({}).to_list(1000)
+        grns = await db["goods_receipts"].find({}).to_list(1000)
+        invoices = await db["invoices"].find({}).to_list(1000)
+        payments = await db["payments"].find({}).to_list(1000)
+        vendors = await db["vendors"].find({}).to_list(500)
+        contracts = await db["contracts"].find({}).to_list(500)
+        assets = await db["fixed_assets"].find({}).to_list(1000)
+        exceptions = await db["exceptions"].find({}).to_list(500)
+    else:
+        rfqs = []
+        pos = []
+        grns = await db["goods_receipts"].find({"store_id": {"$in": list(store_scope)}}).to_list(500) if (is_store and store_scope) else ([] if not is_store else await db["goods_receipts"].find({}).to_list(500))
+        invoices = []
+        payments = []
+        vendors = []
+        contracts = []
+        assets = await db["fixed_assets"].find({}).to_list(1000) if "Asset Manager" in roles else []
+        exceptions = []
+
+    # Inventory items scoped for Store Manager / Procurement / Asset Manager / Global
+    if has_global or is_procurement or is_store or "Asset Manager" in roles:
+        raw_items = await db["inventory_items"].find({}).to_list(1000)
+        items = []
+        for it in raw_items:
+            if store_scope is not None:
+                it = dict(it)
+                it["store_balances"] = {sid: bal for sid, bal in (it.get("store_balances") or {}).items() if sid in store_scope}
+            items.append(it)
+    else:
+        items = []
 
     alert_cfg = await get_config_value("alert_lead_days", {"contract_expiry_warning_days": 60})
     lead_days = int(alert_cfg.get("contract_expiry_warning_days", 60))
 
     total_reqs = len(reqs)
     pending_req_approvals = sum(1 for r in reqs if r["status"] in ("Submitted", "Under Review"))
-    pending_pr_approvals = sum(1 for p in prs if p["status"] == "Submitted")
+    pending_pr_approvals = sum(1 for p in prs if p["status"] == "Submitted") if (has_global or is_finance) else 0
     pending_po_approvals = sum(1 for p in pos if p["status"] == "Pending Approval")
     pending_sel_approvals = sum(1 for r in rfqs if r.get("selection_status") == "Pending Approval")
     pending_pay_approvals = sum(1 for p in payments if p["status"] == "Pending Approval")
     pending_exc_approvals = sum(1 for e in exceptions if e.get("status") == "Pending Approval")
 
-    approved_reqs = sum(1 for r in reqs if r["status"] in ("Approved", "Stock Check", "Stock Reserved", "Partially Fulfilled", "Fulfilled", "Procurement Required", "Closed"))
+    approved_reqs = sum(
+        1 for r in reqs
+        if r["status"] in ("Approved", "Stock Check", "Stock Reserved", "Partially Fulfilled", "Pending Stock", "Issued - Awaiting Acknowledgement", "Receipt Discrepancy - Under Review", "Fulfilled", "Procurement Required", "Closed")
+    )
     pending_prs = sum(1 for p in prs if p["status"] in ("Draft", "Submitted", "Approved"))
     active_rfqs = sum(1 for r in rfqs if r["status"] in ("Open", "Technical Evaluation", "Comparative Statement Ready", "Selection Pending Approval"))
     pending_pos = sum(1 for p in pos if p["status"] in ("Pending Approval", "Issued", "Vendor Acknowledged", "Partially Delivered", "On Hold"))
@@ -126,7 +276,6 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
         if c["expiring_soon"] or c["is_expired"]:
             expiring_contracts += 1
 
-    # Charts: Monthly Procurement Expenditure
     monthly_map: Dict[str, float] = {}
     for po in pos:
         if po["status"] == "Cancelled":
@@ -136,7 +285,6 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
             monthly_map[m] = round(monthly_map.get(m, 0.0) + float(po.get("total_amount", 0)), 2)
     monthly_expenditure = [{"month": k, "spend": v} for k, v in sorted(monthly_map.items())]
 
-    # Department-wise spending
     dept_map: Dict[str, Dict[str, float]] = {}
     for b in budgets:
         dn = b["department_name"]
@@ -148,7 +296,6 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
         )
     department_spending = list(dept_map.values())
 
-    # Category-wise procurement
     cat_map: Dict[str, float] = {}
     for pr in prs:
         if pr["status"] in ("Rejected", "Cancelled"):
@@ -157,7 +304,6 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
         cat_map[c_name] = round(cat_map.get(c_name, 0.0) + float(pr.get("total_estimated_value", 0)), 2)
     category_procurement = [{"category": k, "value": v} for k, v in cat_map.items()]
 
-    # Vendor performance
     vendor_performance = [
         {
             "vendor": v["company_name"][:18],
@@ -168,16 +314,13 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
         for v in vendors[:7]
     ]
 
-    # Planned vs Unplanned
     planned_val = round(sum(float(p.get("total_estimated_value", 0)) for p in prs if p.get("is_planned") and p["status"] not in ("Rejected", "Cancelled")), 2)
     unplanned_val = round(sum(float(p.get("total_estimated_value", 0)) for p in prs if not p.get("is_planned") and p["status"] not in ("Rejected", "Cancelled")), 2)
     planned_vs_unplanned = [
         {"name": "Planned (APP)", "value": planned_val, "count": sum(1 for p in prs if p.get("is_planned"))},
         {"name": "Unplanned / Ad-Hoc", "value": unplanned_val, "count": sum(1 for p in prs if not p.get("is_planned"))},
-    ]
+    ] if prs else []
 
-    # Actionable Queue based on user's role
-    roles = set(get_effective_roles(current_user))
     action_items: List[Dict[str, Any]] = []
     if roles.intersection({"Department Head (HOD)", "Principal", "Management/Admin", "System Administrator"}):
         for r in reqs:
@@ -185,8 +328,8 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
                 action_items.append({"type": "Requirement Review", "id": r["id"], "title": f"{r['item_name']} ({r['department_name']})", "route": "/requirements", "severity": "info"})
     if roles.intersection({"Store Manager", "System Administrator"}):
         for r in reqs:
-            if r["status"] == "Stock Check":
-                action_items.append({"type": "Mandatory Stock Check", "id": r["id"], "title": f"{r['item_name']} x {r['quantity']}", "route": "/requirements", "severity": "warning"})
+            if r["status"] in ("Stock Check", "Partially Fulfilled", "Pending Stock", "Stock Reserved", "Receipt Discrepancy - Under Review"):
+                action_items.append({"type": f"Store: {r['status']}", "id": r["id"], "title": f"{r['item_name']} x {r['quantity']}", "route": "/requirements", "severity": "warning"})
     if roles.intersection({"Finance Officer", "Principal", "Management/Admin", "System Administrator"}):
         for p in prs:
             if p["status"] == "Submitted":
@@ -230,17 +373,48 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
     }
 
 
-async def _build_report_dataset(report_key: str) -> Tuple[str, List[str], List[List[Any]]]:
+async def _build_report_dataset(report_key: str, current_user: Dict[str, Any]) -> Tuple[str, List[str], List[List[Any]]]:
     db = get_db()
+    roles = set(get_effective_roles(current_user))
+    has_global = bool(roles.intersection(GLOBAL_REPORT_ROLES))
+    assigned_depts = get_user_assigned_departments(current_user)
+    store_scope = await authorized_store_ids(db, current_user)
+
     if report_key == "requirements":
         docs = await db["requirements"].find({}).sort("created_at", -1).to_list(1000)
+        docs = [d for d in docs if can_view_requirement(current_user, d)]
+        rows = []
+        for doc in docs:
+            lines = doc.get("lines") or [{
+                "item_name": doc.get("item_name", ""),
+                "category": doc.get("category", ""),
+                "quantity": doc.get("quantity", 0),
+                "issued_qty": doc.get("issued_qty", 0),
+                "outstanding_qty": doc.get("outstanding_qty", 0),
+                "acknowledged_qty": doc.get("acknowledged_qty", 0),
+                "unit_of_measurement": doc.get("unit_of_measurement", "Nos"),
+            }]
+            for line in lines:
+                rows.append([
+                    doc.get("id", ""), doc.get("department_name", ""), doc.get("requester_name", ""),
+                    line.get("item_name", doc.get("item_name", "")),
+                    line.get("category", doc.get("category", "")),
+                    line.get("unit_of_measurement", doc.get("unit_of_measurement", "")),
+                    line.get("quantity", 0), line.get("issued_qty", 0),
+                    line.get("acknowledged_qty", 0),
+                    line.get("outstanding_qty", line.get("quantity", 0)),
+                    doc.get("priority", ""), doc.get("status", ""),
+                ])
         return (
             "Requirement Report",
-            ["Req ID", "Department", "Requester", "Item", "Category", "Qty", "Issued", "Outstanding", "Priority", "Status"],
-            [[d["id"], d["department_name"], d["requester_name"], d["item_name"], d["category"], d["quantity"], d.get("issued_qty", 0), d.get("outstanding_qty", 0), d["priority"], d["status"]] for d in docs],
+            ["Req ID", "Department", "Requester", "Item", "Category", "UOM", "Qty", "Issued", "Acknowledged", "Outstanding", "Priority", "Status"],
+            rows,
         )
     if report_key == "requisitions":
-        docs = await db["purchase_requisitions"].find({}).sort("created_at", -1).to_list(1000)
+        filt: Dict[str, Any] = {}
+        if not has_global and not roles.intersection({"Procurement Officer", "Finance Officer"}):
+            filt["department_id"] = {"$in": list(assigned_depts)} if assigned_depts else "__none__"
+        docs = await db["purchase_requisitions"].find(filt).sort("created_at", -1).to_list(1000)
         return (
             "Purchase Requisition Report",
             ["PR ID", "Requirements", "Department", "Category", "Route", "Est. Value (INR)", "Budget Status", "Status"],
@@ -268,7 +442,10 @@ async def _build_report_dataset(report_key: str) -> Tuple[str, List[str], List[L
             [[d["id"], f"V{d.get('version', 1)}", d["vendor_name"], d["department_name"], d["po_date"], d["expected_delivery_date"], d["total_amount"], d.get("received_value", 0), d["status"]] for d in docs],
         )
     if report_key == "grns":
-        docs = await db["goods_receipts"].find({}).sort("created_at", -1).to_list(1000)
+        filt = {}
+        if not has_global and not roles.intersection({"Procurement Officer", "Finance Officer"}) and store_scope is not None:
+            filt["store_id"] = {"$in": list(store_scope)} if store_scope else "__none__"
+        docs = await db["goods_receipts"].find(filt).sort("created_at", -1).to_list(1000)
         return (
             "Goods Receipt Note (GRN) Report",
             ["GRN ID", "Type", "PO ID", "Vendor", "Received Date", "Received By", "Status"],
@@ -278,11 +455,17 @@ async def _build_report_dataset(report_key: str) -> Tuple[str, List[str], List[L
         docs = await db["inventory_items"].find({}).sort("name", 1).to_list(1000)
         rows = []
         for d in docs:
-            _recompute_item_totals(d)
-            rows.append([d["item_code"], d["name"], d["category"], d["item_type"], d["on_hand_qty"], d["reserved_qty"], d["quarantine_qty"], d["available_qty"], d["reorder_level"], d["total_valuation"]])
-        return ("Inventory Report", ["Code", "Item Name", "Category", "Type", "On Hand", "Reserved", "Quarantine", "Available", "Reorder Lvl", "Valuation (INR)"], rows)
+            item = dict(d)
+            if store_scope is not None and not has_global and "Procurement Officer" not in roles:
+                item["store_balances"] = {sid: bal for sid, bal in (item.get("store_balances") or {}).items() if sid in store_scope}
+            _recompute_item_totals(item)
+            rows.append([item["item_code"], item["name"], item["category"], item["item_type"], item["unit_of_measurement"], item["on_hand_qty"], item["reserved_qty"], item["quarantine_qty"], item["available_qty"], item["reorder_level"], item["total_valuation"]])
+        return ("Inventory Report", ["Code", "Item Name", "Category", "Type", "UOM", "On Hand", "Reserved", "Quarantine", "Available", "Reorder Lvl", "Valuation (INR)"], rows)
     if report_key == "stock-movements":
-        docs = await db["stock_transactions"].find({}).sort("timestamp", -1).to_list(1000)
+        filt = {}
+        if not has_global and store_scope is not None:
+            filt["store_id"] = {"$in": list(store_scope)} if store_scope else "__none__"
+        docs = await db["stock_transactions"].find(filt).sort("timestamp", -1).to_list(1000)
         return (
             "Stock Movement Report",
             ["Txn ID", "Timestamp", "Item", "Store", "Type", "Qty", "Ref Type", "Ref ID", "Actor"],
@@ -303,7 +486,10 @@ async def _build_report_dataset(report_key: str) -> Tuple[str, List[str], List[L
             [[d["id"], d["invoice_id"], d["vendor_name"], d["amount"], d["payment_mode"], d.get("bank_reference_number") or "-", d.get("settlement_date") or "-", d["status"]] for d in docs],
         )
     if report_key in ("department-expenditure", "budget-utilization"):
-        docs = await db["budgets"].find({}).sort("department_name", 1).to_list(500)
+        filt = {}
+        if not has_global and "Finance Officer" not in roles:
+            filt["department_id"] = {"$in": list(assigned_depts)} if assigned_depts else "__none__"
+        docs = await db["budgets"].find(filt).sort("department_name", 1).to_list(500)
         title = "Department Expenditure Report" if report_key == "department-expenditure" else "Budget Utilization Report"
         return (
             title,
@@ -343,9 +529,13 @@ async def _build_report_dataset(report_key: str) -> Tuple[str, List[str], List[L
 
 @router.get("/preview/{report_key}")
 async def preview_report(report_key: str, current_user: Dict[str, Any] = Depends(get_current_user)):
-    if is_requester(current_user) or "reports" not in (current_user.get("allowed_modules") or []):
-        raise HTTPException(status_code=403, detail="Report access is not permitted")
-    title, headers, rows = await _build_report_dataset(report_key)
+    if report_key not in REPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=404, detail=f"Unknown report key '{report_key}'")
+    if not _can_access_report(current_user, report_key):
+        await log_audit(current_user, "REPORT_ACCESS_DENIED", "Reports", "Report", report_key, reason="Unauthorized report preview attempt")
+        raise HTTPException(status_code=403, detail="Report access is not permitted for your role")
+    title, headers, rows = await _build_report_dataset(report_key, current_user)
+    await log_audit(current_user, "REPORT_PREVIEWED", "Reports", "Report", report_key)
     return {"title": title, "headers": headers, "rows": rows}
 
 
@@ -355,9 +545,13 @@ async def export_report(
     fmt: str = Query("excel", pattern="^(excel|pdf)$"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    if is_requester(current_user) or "reports" not in (current_user.get("allowed_modules") or []):
-        raise HTTPException(status_code=403, detail="Report export is not permitted")
-    title, headers, rows = await _build_report_dataset(report_key)
+    if report_key not in REPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=404, detail=f"Unknown report key '{report_key}'")
+    if not _can_access_report(current_user, report_key):
+        await log_audit(current_user, "REPORT_EXPORT_DENIED", "Reports", "Report", report_key, reason=f"Unauthorized {fmt} export attempt")
+        raise HTTPException(status_code=403, detail="Report export is not permitted for your role")
+    title, headers, rows = await _build_report_dataset(report_key, current_user)
+    await log_audit(current_user, "REPORT_EXPORTED", "Reports", "Report", report_key, metadata={"format": fmt, "row_count": len(rows)})
     if fmt == "excel":
         data = generate_excel_report(title, headers, rows)
         return Response(

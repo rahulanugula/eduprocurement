@@ -45,6 +45,17 @@ const STATUS_STYLES = {
   Disposed: 'bg-slate-200 text-slate-700 border-slate-300',
   'Returned for Modification': 'bg-orange-50 text-orange-700 border-orange-200',
   'Pending Disposal': 'bg-orange-50 text-orange-700 border-orange-200',
+  'Issued - Awaiting Acknowledgement': 'bg-teal-50 text-teal-700 border-teal-200',
+  'Receipt Discrepancy - Under Review': 'bg-rose-50 text-rose-700 border-rose-200',
+  'Pending Stock': 'bg-amber-50 text-amber-800 border-amber-200',
+  'Pending Classification': 'bg-slate-100 text-slate-700 border-slate-300',
+  'External / Service Pending': 'bg-sky-50 text-sky-700 border-sky-200',
+  'Pending Return': 'bg-amber-50 text-amber-800 border-amber-200',
+  'Partially Returned': 'bg-blue-50 text-blue-700 border-blue-200',
+  Returned: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  ISSUE_REVERSAL: 'bg-purple-50 text-purple-700 border-purple-200',
+  RETURN_DAMAGED: 'bg-rose-50 text-rose-700 border-rose-200',
+  RETURN_GOOD: 'bg-emerald-50 text-emerald-700 border-emerald-200',
 }
 
 export default function StatusBadge({ status }) {
