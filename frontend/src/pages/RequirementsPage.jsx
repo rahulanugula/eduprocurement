@@ -37,6 +37,7 @@ export default function RequirementsPage() {
   const [issues, setIssues] = useState([])
   const [catalogItemInput, setCatalogItemInput] = useState('')
   const [lineDrafts, setLineDrafts] = useState([])
+  const [catalogSearch, setCatalogSearch] = useState('')
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState(urlParams.get('status') || '')
   const [loading, setLoading] = useState(true)
@@ -93,6 +94,7 @@ export default function RequirementsPage() {
     setEditingReq(null)
     setLineDrafts([])
     setCatalogItemInput('')
+    setCatalogSearch('')
     setForm(initialRequirementForm())
   }
 
@@ -239,6 +241,31 @@ export default function RequirementsPage() {
     } catch (err) {
       addToast(extractError(err), 'error')
     }
+  }
+
+  const toggleCatalogItemInDrafts = (item) => {
+    setLineDrafts((old) => {
+      const exists = old.some((line) => line.item_id === item.id)
+      if (exists) {
+        return old.filter((line) => line.item_id !== item.id)
+      }
+      return [
+        ...old,
+        {
+          item_id: item.id,
+          item_name: item.name,
+          category: item.category,
+          item_type: item.item_type,
+          description: '',
+          quantity: 1,
+          unit_of_measurement: item.unit_of_measurement || 'Nos',
+        },
+      ]
+    })
+  }
+
+  const updateDraftLine = (index, patch) => {
+    setLineDrafts((old) => old.map((line, i) => (i === index ? { ...line, ...patch } : line)))
   }
 
   const addCurrentLineToDrafts = () => {
@@ -825,36 +852,133 @@ export default function RequirementsPage() {
         open={createOpen}
         onClose={closeRequirementEditor}
         title={editingReq ? `Edit Requirement ${editingReq.id}` : 'Raise a Requirement'}
-        subtitle="Add one or more items under a single requirement number."
-        maxWidth="max-w-3xl"
+        subtitle="Check one or more catalogue items or add custom items under a single requirement number."
+        maxWidth="max-w-4xl"
       >
         <div className="space-y-4 text-xs">
+          {/* Multi-select Catalogue Picker */}
+          <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <label htmlFor="req-catalog-multiselect-search" className="font-semibold text-slate-800">
+                1. Select Catalogue Items (check multiple)
+              </label>
+              <input
+                id="req-catalog-multiselect-search"
+                value={catalogSearch}
+                onChange={(e) => setCatalogSearch(e.target.value)}
+                placeholder="Search by name, code, or category..."
+                className="w-full sm:w-64 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+              />
+            </div>
+            <div className="max-h-44 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200">
+              {items.filter((it) => {
+                const term = catalogSearch.trim().toLowerCase()
+                if (!term) return true
+                return (
+                  String(it.name || '').toLowerCase().includes(term)
+                  || String(it.item_code || '').toLowerCase().includes(term)
+                  || String(it.category || '').toLowerCase().includes(term)
+                )
+              }).map((it) => {
+                const checked = lineDrafts.some((line) => line.item_id === it.id)
+                return (
+                  <label
+                    key={it.id}
+                    className={`flex items-center justify-between gap-3 px-3 py-2 cursor-pointer transition ${
+                      checked ? 'bg-brand-50/70' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleCatalogItemInDrafts(it)}
+                        className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                      />
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900 truncate">
+                          {it.name} <span className="font-normal text-slate-400">({it.item_code})</span>
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          {it.category} · {it.unit_of_measurement}
+                          {it.availability ? ` · ${it.availability}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <span className={`shrink-0 text-[11px] font-semibold ${checked ? 'text-brand-700' : 'text-slate-400'}`}>
+                      {checked ? 'Selected' : 'Select'}
+                    </span>
+                  </label>
+                )
+              })}
+              {items.length === 0 && (
+                <p className="p-3 text-center text-slate-400">No catalogue items loaded.</p>
+              )}
+            </div>
+          </div>
+
+          {/* Selected Lines Table (inline qty + notes edit) */}
           {lineDrafts.length > 0 && (
             <div className="space-y-2 rounded-xl bg-slate-50 border border-slate-200 p-3">
-              <p className="font-semibold text-slate-700">Lines in this requirement ({lineDrafts.length})</p>
-              {lineDrafts.map((line, index) => (
-                <div key={line.id || `${line.item_id}-${index}`} className="flex items-center justify-between gap-2 rounded-lg bg-white border border-slate-100 px-3 py-2">
-                  <div>
-                    <span className="font-semibold text-slate-900">{line.item_name}</span>
-                    <span className="ml-2 text-slate-500">· {line.quantity} {line.unit_of_measurement}</span>
-                    {line.description && <p className="text-[11px] text-slate-400">{line.description}</p>}
-                  </div>
-                  <button
-                    type="button"
-                    aria-label={`Remove ${line.item_name}`}
-                    onClick={() => setLineDrafts((old) => old.filter((_, i) => i !== index))}
-                    className="text-rose-600 font-semibold hover:underline"
-                  >
-                    Remove
-                  </button>
-                </div>
-              ))}
+              <p className="font-semibold text-slate-800">Selected Items ({lineDrafts.length})</p>
+              <div className="space-y-2">
+                {lineDrafts.map((line, index) => {
+                  const isCount = COUNT_UOMS.has(line.unit_of_measurement)
+                  const step = isCount ? '1' : '0.001'
+                  return (
+                    <div
+                      key={line.id || `${line.item_id || 'custom'}-${index}`}
+                      className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2 rounded-lg bg-white border border-slate-200 px-3 py-2"
+                    >
+                      <div className="sm:col-span-5 min-w-0">
+                        <p className="font-semibold text-slate-900 truncate">{line.item_name}</p>
+                        <p className="text-[11px] text-slate-500">
+                          {line.item_id ? 'Catalogue' : 'Custom'} · {line.unit_of_measurement}
+                        </p>
+                      </div>
+                      <div className="sm:col-span-2 flex items-center gap-1">
+                        <input
+                          type="number"
+                          aria-label={`Quantity for ${line.item_name}`}
+                          min={step}
+                          step={step}
+                          value={line.quantity}
+                          onChange={(e) => updateDraftLine(index, { quantity: e.target.value })}
+                          className="w-full rounded-lg border border-slate-300 px-2 py-1 text-right"
+                        />
+                      </div>
+                      <div className="sm:col-span-4">
+                        <input
+                          type="text"
+                          aria-label={`Notes for ${line.item_name}`}
+                          value={line.description || ''}
+                          onChange={(e) => updateDraftLine(index, { description: e.target.value })}
+                          placeholder="Specification / notes (optional)"
+                          className="w-full rounded-lg border border-slate-300 px-2 py-1"
+                        />
+                      </div>
+                      <div className="sm:col-span-1 text-right">
+                        <button
+                          type="button"
+                          aria-label={`Remove ${line.item_name}`}
+                          onClick={() => setLineDrafts((old) => old.filter((_, i) => i !== index))}
+                          className="text-rose-600 font-semibold hover:underline"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-slate-200 p-3">
+          {/* Custom / Unlisted Item Adder */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-dashed border-slate-300 p-3">
+            <p className="sm:col-span-2 font-semibold text-slate-700">2. Add a Custom / Unlisted Item or Service (optional)</p>
             <div>
-              <label htmlFor="req-catalog-input" className="block font-semibold text-slate-700 mb-1">Search Catalogue Item</label>
+              <label htmlFor="req-catalog-input" className="block font-semibold text-slate-700 mb-1">Or Find by Code/Name</label>
               <input
                 id="req-catalog-input"
                 list="requirement-catalog-items"
@@ -871,7 +995,7 @@ export default function RequirementsPage() {
                   }
                 }}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2"
-                placeholder="Search catalog or leave blank for custom item"
+                placeholder="Leave blank to enter a custom item"
               />
               <datalist id="requirement-catalog-items">
                 {items.map((it) => (
@@ -880,14 +1004,14 @@ export default function RequirementsPage() {
               </datalist>
             </div>
             <div>
-              <label htmlFor="req-item-name" className="block font-semibold text-slate-700 mb-1">Item / Service Description *</label>
+              <label htmlFor="req-item-name" className="block font-semibold text-slate-700 mb-1">Custom Item / Service Name</label>
               <input
                 id="req-item-name"
                 readOnly={Boolean(form.item_id)}
                 value={form.item_name}
                 onChange={(e) => setForm({ ...form, item_name: e.target.value })}
                 className={`w-full rounded-xl border border-slate-300 px-3 py-2 ${form.item_id ? 'bg-slate-50 text-slate-600' : ''}`}
-                placeholder="e.g., Whiteboard Markers"
+                placeholder="e.g., Drawing Sheets A3"
               />
             </div>
             <div>

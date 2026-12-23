@@ -1,5 +1,5 @@
 import React from 'react'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -19,10 +19,20 @@ vi.mock('../api/client', () => ({
               unit_of_measurement: 'Nos',
               availability: 'Available',
             },
+            {
+              id: 'ITM-00004',
+              item_code: 'ITM-00004',
+              name: 'A4 Copier Paper 75 GSM',
+              category: 'Stationery & Classroom',
+              item_type: 'Consumable',
+              unit_of_measurement: 'Ream',
+              availability: 'Available',
+            },
           ],
         })
       }
       if (url === '/inventory/issues') return Promise.resolve({ data: [] })
+      if (url === '/requirements') return Promise.resolve({ data: [] })
       if (url === '/reports/dashboard') {
         return Promise.resolve({
           data: {
@@ -73,6 +83,7 @@ vi.mock('../components/ToastProvider', () => ({
 import Layout from '../components/Layout'
 import DashboardPage from '../pages/DashboardPage'
 import InventoryPage from '../pages/InventoryPage'
+import RequirementsPage from '../pages/RequirementsPage'
 
 describe('WP4 requester workspace UX', () => {
   it('shows teacher-friendly navigation labels for pure Requester', async () => {
@@ -111,6 +122,22 @@ describe('WP4 requester workspace UX', () => {
     expect(await screen.findByText('Whiteboard Markers')).toBeInTheDocument()
     expect(screen.queryByText('Low-Stock Alerts Only')).not.toBeInTheDocument()
     expect(screen.queryByText('Valuation')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /\+ Add to Requirement/i })).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: /\+ Add to Requirement/i }).length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('allows selecting multiple catalogue items in Raise Requirement modal', async () => {
+    render(
+      <MemoryRouter>
+        <RequirementsPage />
+      </MemoryRouter>
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /Raise Requirement/i }))
+    const checkboxes = await screen.findAllByRole('checkbox')
+    expect(checkboxes.length).toBeGreaterThanOrEqual(2)
+    fireEvent.click(checkboxes[0])
+    fireEvent.click(checkboxes[1])
+    expect(await screen.findByText('Selected Items (2)')).toBeInTheDocument()
+    expect(screen.getByLabelText('Quantity for Whiteboard Markers')).toBeInTheDocument()
+    expect(screen.getByLabelText('Quantity for A4 Copier Paper 75 GSM')).toBeInTheDocument()
   })
 })
