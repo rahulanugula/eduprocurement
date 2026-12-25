@@ -5,7 +5,13 @@ from pydantic import BaseModel
 
 from app.core.audit import create_notification, log_audit, next_sequence_code, utc_now_iso
 from app.core.database import get_db
-from app.core.security import enforce_segregation_of_duties, get_current_user, require_roles
+from app.core.security import (
+    enforce_segregation_of_duties,
+    get_current_user,
+    get_effective_roles,
+    get_user_assigned_departments,
+    require_roles,
+)
 
 router = APIRouter(prefix="/api/budgets", tags=["Budget Management"])
 
@@ -120,12 +126,20 @@ async def list_budgets(
     department_id: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
     fiscal_year: Optional[str] = Query(None),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Department Head (HOD)", "Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     filt: Dict[str, Any] = {}
     if department_id:
         filt["department_id"] = department_id
+    roles = set(get_effective_roles(current_user))
+    if "Department Head (HOD)" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Finance Officer", "Procurement Officer"}):
+        assigned = list(get_user_assigned_departments(current_user))
+        if department_id and department_id not in assigned:
+            raise HTTPException(status_code=403, detail="Budget is outside your assigned department scope")
+        filt["department_id"] = {"$in": assigned} if assigned else "__none__"
     if category:
         filt["category"] = category
     if fiscal_year:
@@ -176,12 +190,22 @@ async def create_budget(
 async def list_budget_transactions(
     budget_id: Optional[str] = Query(None),
     limit: int = Query(150, le=500),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Department Head (HOD)", "Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     filt: Dict[str, Any] = {}
     if budget_id:
         filt["budget_id"] = budget_id
+    roles = set(get_effective_roles(current_user))
+    if "Department Head (HOD)" in roles and not roles.intersection({"System Administrator", "Management/Admin", "Principal", "Finance Officer", "Procurement Officer"}):
+        assigned = get_user_assigned_departments(current_user)
+        dept_budgets = await db["budgets"].find({"department_id": {"$in": list(assigned)}}).to_list(200) if assigned else []
+        allowed_ids = [b["id"] for b in dept_budgets]
+        if budget_id and budget_id not in allowed_ids:
+            raise HTTPException(status_code=403, detail="Budget transactions are outside your assigned department scope")
+        filt["budget_id"] = {"$in": allowed_ids} if allowed_ids else "__none__"
     docs = await db["budget_transactions"].find(filt).sort("timestamp", -1).limit(limit).to_list(limit)
     for d in docs:
         d.pop("_id", None)

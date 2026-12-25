@@ -35,7 +35,9 @@ class PlanReview(BaseModel):
 async def list_annual_plans(
     fiscal_year: Optional[str] = Query(None),
     department_id: Optional[str] = Query(None),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Department Head (HOD)", "Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     filt: Dict[str, Any] = {}
@@ -52,7 +54,9 @@ async def list_annual_plans(
 @router.post("")
 async def create_annual_plan(
     payload: AnnualPlanCreate,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Department Head (HOD)", "Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     app_id = await next_sequence_code("APP", include_year=True, pad=4)
@@ -125,7 +129,11 @@ async def review_annual_plan(
 
 
 @router.get("/consolidation")
-async def get_demand_consolidation(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_demand_consolidation(
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
+):
     db = get_db()
     plans = await db["annual_plans"].find({"status": "Approved Baseline"}).to_list(500)
     by_category: Dict[str, Dict[str, Any]] = {}

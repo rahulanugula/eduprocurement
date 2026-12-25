@@ -100,7 +100,9 @@ async def list_vendors(
     category: Optional[str] = Query(None),
     avl_only: bool = Query(False),
     status: Optional[str] = Query(None),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Procurement Officer", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     docs = await db["vendors"].find({}).sort("company_name", 1).to_list(300)
@@ -117,7 +119,12 @@ async def list_vendors(
 
 
 @router.get("/{vendor_id}")
-async def get_vendor(vendor_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_vendor(
+    vendor_id: str,
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Procurement Officer", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
+):
     db = get_db()
     v = await db["vendors"].find_one({"id": vendor_id})
     if not v:
@@ -317,7 +324,9 @@ async def verify_bank_change(
 async def add_vendor_complaint(
     vendor_id: str,
     payload: VendorComplaintCreate,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Store Manager", "Procurement Officer", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     v = await db["vendors"].find_one({"id": vendor_id})

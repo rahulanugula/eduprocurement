@@ -66,7 +66,9 @@ class GRNReversalInput(BaseModel):
 async def list_grns(
     po_id: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Store Manager", "Procurement Officer", "Finance Officer", "Asset Manager", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     filt: Dict[str, Any] = {}

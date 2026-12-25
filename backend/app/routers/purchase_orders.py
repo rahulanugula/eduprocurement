@@ -70,7 +70,9 @@ class POStatusAction(BaseModel):
 async def list_purchase_orders(
     status: Optional[str] = Query(None),
     vendor_id: Optional[str] = Query(None),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Procurement Officer", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     filt: Dict[str, Any] = {}
@@ -85,7 +87,12 @@ async def list_purchase_orders(
 
 
 @router.get("/{po_id}")
-async def get_purchase_order(po_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_purchase_order(
+    po_id: str,
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Procurement Officer", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
+):
     db = get_db()
     doc = await db["purchase_orders"].find_one({"id": po_id})
     if not doc:

@@ -146,7 +146,9 @@ async def _run_three_way_match(db: Any, inv: Dict[str, Any], po: Dict[str, Any],
 async def list_invoices(
     status: Optional[str] = Query(None),
     po_id: Optional[str] = Query(None),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Finance Officer", "Procurement Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     filt: Dict[str, Any] = {}
@@ -161,7 +163,11 @@ async def list_invoices(
 
 
 @router.get("/payments")
-async def list_payments(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def list_payments(
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
+):
     db = get_db()
     docs = await db["payments"].find({}).sort("created_at", -1).to_list(300)
     for d in docs:

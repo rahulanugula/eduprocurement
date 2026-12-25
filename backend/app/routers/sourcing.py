@@ -82,7 +82,11 @@ class SelectionApproval(BaseModel):
 
 
 @router.get("/rfqs")
-async def list_rfqs(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def list_rfqs(
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Procurement Officer", "Technical Evaluator", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
+):
     db = get_db()
     docs = await db["rfqs"].find({}).sort("created_at", -1).to_list(300)
     for d in docs:
@@ -91,7 +95,12 @@ async def list_rfqs(current_user: Dict[str, Any] = Depends(get_current_user)):
 
 
 @router.get("/rfqs/{rfq_id}")
-async def get_rfq(rfq_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_rfq(
+    rfq_id: str,
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Procurement Officer", "Technical Evaluator", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
+):
     db = get_db()
     doc = await db["rfqs"].find_one({"id": rfq_id})
     if not doc:
@@ -203,7 +212,12 @@ async def add_rfq_clarification(
 
 
 @router.get("/quotations")
-async def list_quotations(rfq_id: Optional[str] = None, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def list_quotations(
+    rfq_id: Optional[str] = None,
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Procurement Officer", "Technical Evaluator", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
+):
     db = get_db()
     filt = {"rfq_id": rfq_id} if rfq_id else {}
     docs = await db["quotations"].find(filt).sort("created_at", -1).to_list(300)
@@ -358,7 +372,12 @@ async def log_negotiation(
 
 
 @router.get("/rfqs/{rfq_id}/comparative-statement")
-async def get_comparative_statement(rfq_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_comparative_statement(
+    rfq_id: str,
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Procurement Officer", "Technical Evaluator", "Contract Manager", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
+):
     db = get_db()
     rfq = await db["rfqs"].find_one({"id": rfq_id})
     if not rfq:

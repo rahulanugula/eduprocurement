@@ -69,7 +69,9 @@ def _enrich_contract_expiry(c: Dict[str, Any], lead_days: int = 60) -> Dict[str,
 @router.get("")
 async def list_contracts(
     expiring_only: bool = Query(False),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Contract Manager", "Procurement Officer", "Finance Officer", "Asset Manager", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     alert_cfg = await get_config_value("alert_lead_days", {"contract_expiry_warning_days": 60})

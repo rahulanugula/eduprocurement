@@ -73,7 +73,9 @@ class AssetDisposalApproval(BaseModel):
 async def list_assets(
     category: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Asset Manager", "Store Manager", "Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
 ):
     db = get_db()
     filt: Dict[str, Any] = {}
@@ -135,7 +137,12 @@ async def create_asset(
 
 
 @router.get("/{asset_id}/qr")
-async def generate_asset_qr(asset_id: str):
+async def generate_asset_qr(
+    asset_id: str,
+    current_user: Dict[str, Any] = Depends(
+        require_roles(["Asset Manager", "Store Manager", "Procurement Officer", "Finance Officer", "Principal", "Management/Admin", "System Administrator"])
+    ),
+):
     db = get_db()
     asset = await db["fixed_assets"].find_one({"id": asset_id})
     if not asset:
