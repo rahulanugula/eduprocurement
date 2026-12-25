@@ -239,9 +239,8 @@ export default function InventoryPage() {
     return true
   })
 
-  const visibleIssues = searchParams.get('custody') === 'returnable'
-    ? issues.filter((issue) => issue.is_returnable)
-    : issues
+  const isReturnableFilter = searchParams.get('custody') === 'returnable'
+  const visibleIssues = isReturnableFilter ? returnableOpenIssues : issues
 
   const selectedMoveItem = items.find((item) => item.id === moveForm.item_id)
   const selectedReturnIssue = issues.find((iss) => iss.id === moveForm.reference_issue_id)
@@ -339,7 +338,7 @@ export default function InventoryPage() {
         {[
           ['items', `${isPureRequester ? 'Catalogue' : 'Item Master'} (${items.length})`],
           ['ledger', `Stock Ledger (${txns.length})`],
-          ['issues', `${isPureRequester ? 'My Returnable Items' : 'Internal Issues & Returnables'} (${visibleIssues.length})`],
+          ['issues', `${isPureRequester ? (isReturnableFilter ? 'My Returnable Items (Outstanding)' : 'My Returnable Items') : 'Internal Issues & Returnables'} (${visibleIssues.length})`],
           ['adjustments', `Adjustments (${adjustments.length})`],
           ['stores', `Store Locations (${stores.length})`],
         ].filter(([k]) => canManage || k === 'items' || (isPureRequester && k === 'issues')).map(([k, lbl]) => (

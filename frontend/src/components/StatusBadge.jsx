@@ -23,6 +23,7 @@ const STATUS_STYLES = {
   Potential: 'bg-slate-100 text-slate-600 border-slate-200',
   'Stock Check': 'bg-amber-50 text-amber-800 border-amber-200',
   'Stock Reserved': 'bg-indigo-50 text-indigo-700 border-indigo-200',
+  'Partially Reserved': 'bg-indigo-50 text-indigo-700 border-indigo-200',
   'Partially Fulfilled': 'bg-amber-50 text-amber-800 border-amber-200',
   'Partially Delivered': 'bg-amber-50 text-amber-800 border-amber-200',
   'Partially Accepted': 'bg-amber-50 text-amber-800 border-amber-200',

@@ -113,7 +113,7 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
         pending = sum(1 for req in own if req.get("status") in {"Submitted", "Under Review"})
         ready = sum(
             1 for req in own
-            if req.get("status") == "Stock Reserved"
+            if req.get("status") in {"Stock Reserved", "Partially Reserved"}
             or any(dec(line.get("reserved_qty", 0)) > 0 for line in req.get("lines") or [])
         )
         completed = sum(1 for req in own if req.get("status") in {"Fulfilled", "Closed"})
@@ -137,14 +137,14 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
                     "type": "Receipt",
                     "id": issue["id"],
                     "title": f"Confirm receipt of {issue.get('item_name', 'issued item')} ({issue.get('reference_id', '')})",
-                    "route": "/requirements?receipt=pending",
+                    "route": f"/requirements?receipt=pending&issue_id={issue['id']}",
                 })
             elif issue.get("receipt_status") == "Discrepancy - Under Review" or dec(issue.get("disputed_qty", 0)) > 0:
                 action_items.append({
                     "type": "Discrepancy",
                     "id": issue["id"],
                     "title": f"Receipt discrepancy under review for {issue.get('item_name', 'issued item')}",
-                    "route": "/requirements?receipt=disputed",
+                    "route": f"/requirements?receipt=disputed&issue_id={issue['id']}",
                 })
 
         recent_reqs = [_safe_requirement_response(r, current_user) for r in own[:5]]
@@ -235,7 +235,7 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
 
     approved_reqs = sum(
         1 for r in reqs
-        if r["status"] in ("Approved", "Stock Check", "Stock Reserved", "Partially Fulfilled", "Pending Stock", "Issued - Awaiting Acknowledgement", "Receipt Discrepancy - Under Review", "Fulfilled", "Procurement Required", "Closed")
+        if r["status"] in ("Approved", "Stock Check", "Partially Reserved", "Stock Reserved", "Partially Fulfilled", "Pending Stock", "Issued - Awaiting Acknowledgement", "Receipt Discrepancy - Under Review", "Fulfilled", "Procurement Required", "Closed")
     )
     pending_prs = sum(1 for p in prs if p["status"] in ("Draft", "Submitted", "Approved"))
     active_rfqs = sum(1 for r in rfqs if r["status"] in ("Open", "Technical Evaluation", "Comparative Statement Ready", "Selection Pending Approval"))
@@ -325,10 +325,10 @@ async def get_dashboard_data(current_user: Dict[str, Any] = Depends(get_current_
     if roles.intersection({"Department Head (HOD)", "Principal", "Management/Admin", "System Administrator"}):
         for r in reqs:
             if r["status"] in ("Submitted", "Under Review"):
-                action_items.append({"type": "Requirement Review", "id": r["id"], "title": f"{r['item_name']} ({r['department_name']})", "route": "/requirements", "severity": "info"})
+                action_items.append({"type": "Requirement Review", "id": r["id"], "title": f"{r['item_name']} ({r['department_name']})", "route": "/requirements?review=pending", "severity": "info"})
     if roles.intersection({"Store Manager", "System Administrator"}):
         for r in reqs:
-            if r["status"] in ("Stock Check", "Partially Fulfilled", "Pending Stock", "Stock Reserved", "Receipt Discrepancy - Under Review"):
+            if r["status"] in ("Stock Check", "Partially Fulfilled", "Partially Reserved", "Pending Stock", "Stock Reserved", "Receipt Discrepancy - Under Review"):
                 action_items.append({"type": f"Store: {r['status']}", "id": r["id"], "title": f"{r['item_name']} x {r['quantity']}", "route": "/requirements", "severity": "warning"})
     if roles.intersection({"Finance Officer", "Principal", "Management/Admin", "System Administrator"}):
         for p in prs:

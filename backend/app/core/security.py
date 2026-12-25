@@ -148,7 +148,7 @@ def can_view_requirement(user: Dict[str, Any], requirement: Dict[str, Any]) -> b
             return True
     if "Store Manager" in roles:
         if requirement.get("status") in {
-            "Approved", "Stock Check", "Stock Reserved", "Partially Fulfilled",
+            "Approved", "Stock Check", "Partially Reserved", "Stock Reserved", "Partially Fulfilled",
             "Pending Stock", "Issued - Awaiting Acknowledgement",
             "Receipt Discrepancy - Under Review", "Pending Classification",
             "External / Service Pending", "Fulfilled", "Closed",

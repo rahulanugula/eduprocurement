@@ -98,11 +98,24 @@ export default function Layout() {
     } catch {}
   }
 
+  const PHASE1_OPERATIONAL_MODS = new Set(['dashboard', 'requirements', 'inventory', 'inventory_view'])
+
   const userRoles = user?.roles || (user?.role ? [user.role] : [])
   const isPureRequester = userRoles.length > 0 && userRoles.every((r) => r === 'Requester')
+  const isPhase1ScopedStaff =
+    userRoles.length > 0 &&
+    !isPureRequester &&
+    userRoles.every((r) => r === 'Requester' || r === 'Department Head (HOD)' || r === 'Store Manager')
   const visibleNav = isPureRequester
     ? REQUESTER_NAV_ITEMS
-    : NAV_ITEMS.filter((item) => hasModule(item.mod) || (item.altMod && hasModule(item.altMod)))
+    : NAV_ITEMS.filter((item) => {
+        const permitted = hasModule(item.mod) || (item.altMod && hasModule(item.altMod))
+        if (!permitted) return false
+        if (isPhase1ScopedStaff) {
+          return PHASE1_OPERATIONAL_MODS.has(item.mod) || (item.altMod && PHASE1_OPERATIONAL_MODS.has(item.altMod))
+        }
+        return true
+      })
 
   return (
     <div className="min-h-screen flex bg-slate-50">

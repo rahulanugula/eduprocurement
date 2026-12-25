@@ -388,6 +388,7 @@ async def list_items(
     requester_view = is_pure_requester(current_user)
     if requester_view:
         result = []
+        as_of = utc_now_iso()
         term = (search or "").strip().casefold()
         for item in items:
             if not item.get("is_active", True):
@@ -405,8 +406,15 @@ async def list_items(
             else:
                 result_copy = dict(item)
                 _recompute_item_totals(result_copy)
-                avail = float(result_copy.get("available_qty", 0))
-                if avail <= 0:
+                store_balances = item.get("store_balances") or {}
+                if store_balances:
+                    total_avail = sum(
+                        (compute_store_available(bal) for bal in store_balances.values()),
+                        Decimal("0"),
+                    )
+                else:
+                    total_avail = dec(result_copy.get("available_qty", 0))
+                if total_avail <= 0:
                     availability = "Currently Unavailable"
                 else:
                     availability = "Available"
@@ -425,6 +433,7 @@ async def list_items(
                 "description": item.get("description", ""),
                 "is_stockable": bool(item.get("is_stockable", True)),
                 "availability": availability,
+                "availability_as_of": as_of,
             })
         return result
 

@@ -82,6 +82,11 @@ export default function RequirementsPage() {
     remarks: '',
   })
   const [reviewForm, setReviewForm] = useState({ decision: 'Approve', reason: '' })
+  const [useLineDecisions, setUseLineDecisions] = useState(false)
+  const [lineDecisions, setLineDecisions] = useState({})
+  const [reviewError, setReviewError] = useState('')
+  const [createError, setCreateError] = useState('')
+  const createErrorRef = useRef(null)
 
   const userRoles = user?.roles || (user?.role ? [user.role] : [])
   const isPureRequester = userRoles.length > 0 && userRoles.every((r) => r === 'Requester')
@@ -95,6 +100,7 @@ export default function RequirementsPage() {
     setLineDrafts([])
     setCatalogItemInput('')
     setCatalogSearch('')
+    setCreateError('')
     setForm(initialRequirementForm())
   }
 
@@ -139,6 +145,28 @@ export default function RequirementsPage() {
   useEffect(() => {
     setStatusFilter(urlParams.get('status') || '')
   }, [urlParams])
+
+  // Open exact issue modal when ?issue_id=ISS-... is present
+  useEffect(() => {
+    const requestedIssueId = urlParams.get('issue_id')
+    if (!requestedIssueId || issues.length === 0) return
+    const targetIssue = issues.find((i) => i.id === requestedIssueId)
+    if (targetIssue && (targetIssue.receipt_status === 'Awaiting Acknowledgement' || Number(targetIssue.pending_ack_qty || 0) > 0)) {
+      setReceiptIssue(targetIssue)
+      setReceiptForm({
+        received_qty: String(targetIssue.pending_ack_qty || targetIssue.quantity),
+        accepted_qty: String(targetIssue.pending_ack_qty || targetIssue.quantity),
+        condition: 'Good',
+        discrepancy_type: '',
+        remarks: '',
+      })
+    } else if (targetIssue && targetIssue.receipt_status === 'Discrepancy - Under Review' && (canStockCheck || canResolveDiscrepancy)) {
+      setDiscrepancyIssue(targetIssue)
+    }
+    const next = new URLSearchParams(urlParams)
+    next.delete('issue_id')
+    setUrlParams(next, { replace: true })
+  }, [urlParams, issues])
 
   // Open blank create modal when ?create=1
   useEffect(() => {
@@ -291,6 +319,7 @@ export default function RequirementsPage() {
 
   const saveRequirement = async (submitImmediately) => {
     if (submitting) return
+    setCreateError('')
     const currentLine = {
       item_id: form.item_id || null,
       item_name: form.item_name,
@@ -302,7 +331,10 @@ export default function RequirementsPage() {
     }
     const lines = [...lineDrafts, ...(currentLine.item_name.trim() ? [currentLine] : [])]
     if (!lines.length) {
-      addToast('Add at least one item line.', 'error')
+      const msg = 'Add at least one item line before saving or submitting.'
+      setCreateError(msg)
+      addToast(msg, 'error')
+      setTimeout(() => createErrorRef.current?.focus(), 0)
       return
     }
     setSubmitting(true)
@@ -329,7 +361,10 @@ export default function RequirementsPage() {
       resetRequirementEditor()
       loadData()
     } catch (err) {
-      addToast(extractError(err), 'error')
+      const msg = extractError(err)
+      setCreateError(msg)
+      addToast(msg, 'error')
+      setTimeout(() => createErrorRef.current?.focus(), 0)
     } finally {
       setSubmitting(false)
     }
@@ -503,16 +538,34 @@ export default function RequirementsPage() {
 
   const handleReviewSubmit = async (e) => {
     e.preventDefault()
+    setReviewError('')
     try {
-      const res = await api.put(`/requirements/${reviewModal.id}/review`, {
-        ...reviewForm,
+      const payload = {
+        decision: reviewForm.decision,
+        reason: reviewForm.reason,
         expected_revision: reviewModal.revision,
-      })
+      }
+      if (useLineDecisions && reviewModal?.lines?.length > 0) {
+        payload.line_decisions = reviewModal.lines.map((line) => {
+          const entry = lineDecisions[line.id] || { decision: 'Approve', approved_qty: line.quantity, reason: '' }
+          return {
+            line_id: line.id,
+            decision: entry.decision,
+            approved_qty: entry.decision === 'Approve' ? (entry.approved_qty === '' ? null : entry.approved_qty) : null,
+            reason: entry.reason || '',
+          }
+        })
+      }
+      const res = await api.put(`/requirements/${reviewModal.id}/review`, payload)
       addToast(`Requirement ${res.data.id} → ${res.data.status}`, 'success')
       setReviewModal(null)
+      setUseLineDecisions(false)
+      setLineDecisions({})
       loadData()
     } catch (err) {
-      addToast(extractError(err), 'error')
+      const msg = extractError(err)
+      setReviewError(msg)
+      addToast(msg, 'error')
     }
   }
 
@@ -709,11 +762,25 @@ export default function RequirementsPage() {
                         <p className="font-medium text-slate-800">{r.department_name}</p>
                         <p className="text-[11px] text-slate-500">{r.requester_name}</p>
                       </td>
-                      <td className="px-4 py-3 text-right font-medium">{r.quantity}</td>
-                      <td className="px-4 py-3 text-right text-indigo-700">{r.reserved_qty || 0}</td>
-                      <td className="px-4 py-3 text-right text-emerald-700 font-medium">{r.issued_qty || 0}</td>
-                      <td className="px-4 py-3 text-right text-teal-700">{r.acknowledged_qty || 0}</td>
-                      <td className="px-4 py-3 text-right font-semibold text-violet-700">{r.outstanding_qty ?? r.quantity}</td>
+                      <td className="px-4 py-3 text-right font-medium">
+                        {r.has_mixed_uoms ? (
+                          <span className="text-[11px] text-slate-600">{r.line_count || r.lines?.length || 1} lines</span>
+                        ) : (
+                          `${r.quantity}${r.unit_of_measurement ? ` ${r.unit_of_measurement}` : ''}`
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right text-indigo-700">
+                        {r.has_mixed_uoms ? '—' : (r.reserved_qty || 0)}
+                      </td>
+                      <td className="px-4 py-3 text-right text-emerald-700 font-medium">
+                        {r.has_mixed_uoms ? '—' : (r.issued_qty || 0)}
+                      </td>
+                      <td className="px-4 py-3 text-right text-teal-700">
+                        {r.has_mixed_uoms ? '—' : (r.acknowledged_qty || 0)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-semibold text-violet-700">
+                        {r.has_mixed_uoms ? '—' : (r.outstanding_qty ?? 0)}
+                      </td>
                       <td className="px-4 py-3"><StatusBadge status={r.status} /></td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
@@ -743,7 +810,17 @@ export default function RequirementsPage() {
                           {canReview && (r.status === 'Submitted' || r.status === 'Under Review') && (
                             <button
                               type="button"
-                              onClick={() => { setReviewModal(r); setReviewForm({ decision: 'Approve', reason: '' }) }}
+                              onClick={() => {
+                                setReviewModal(r)
+                                setReviewForm({ decision: 'Approve', reason: '' })
+                                setReviewError('')
+                                setUseLineDecisions(false)
+                                const initialMap = {}
+                                ;(r.lines || []).forEach((l) => {
+                                  initialMap[l.id] = { decision: 'Approve', approved_qty: String(l.quantity), reason: '' }
+                                })
+                                setLineDecisions(initialMap)
+                              }}
                               className="rounded-lg bg-emerald-600 text-white px-2.5 py-1 text-[11px] font-semibold hover:bg-emerald-700"
                             >
                               Review
@@ -799,25 +876,30 @@ export default function RequirementsPage() {
                               )}
                             </>
                           ))}
-                          {pendingIssuesForReq.map((issue) => (
-                            <button
-                              type="button"
-                              key={issue.id}
-                              onClick={() => {
-                                setReceiptIssue(issue)
-                                setReceiptForm({
-                                  received_qty: String(issue.pending_ack_qty || issue.quantity),
-                                  accepted_qty: String(issue.pending_ack_qty || issue.quantity),
-                                  condition: 'Good',
-                                  discrepancy_type: '',
-                                  remarks: '',
-                                })
-                              }}
-                              className="rounded-lg bg-teal-600 text-white px-2.5 py-1 text-[11px] font-semibold"
-                            >
-                              Confirm Receipt
-                            </button>
-                          ))}
+                          {pendingIssuesForReq.map((issue) => {
+                            const pendingQty = issue.pending_ack_qty || issue.quantity
+                            const label = `Confirm Receipt · ${issue.id} · ${issue.item_name} (${pendingQty} ${issue.unit_of_measurement})`
+                            return (
+                              <button
+                                type="button"
+                                key={issue.id}
+                                aria-label={label}
+                                onClick={() => {
+                                  setReceiptIssue(issue)
+                                  setReceiptForm({
+                                    received_qty: String(pendingQty),
+                                    accepted_qty: String(pendingQty),
+                                    condition: 'Good',
+                                    discrepancy_type: '',
+                                    remarks: '',
+                                  })
+                                }}
+                                className="rounded-lg bg-teal-600 text-white px-2.5 py-1 text-[11px] font-semibold"
+                              >
+                                Confirm Receipt ({issue.id} · {issue.item_name} · {pendingQty} {issue.unit_of_measurement})
+                              </button>
+                            )
+                          })}
                           {(canStockCheck || canResolveDiscrepancy) && disputedIssuesForReq.map((issue) => (
                             <button
                               type="button"
@@ -856,6 +938,16 @@ export default function RequirementsPage() {
         maxWidth="max-w-4xl"
       >
         <div className="space-y-4 text-xs">
+          {createError && (
+            <div
+              ref={createErrorRef}
+              tabIndex={-1}
+              role="alert"
+              className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-rose-800 outline-none focus:ring-2 focus:ring-rose-400"
+            >
+              {createError}
+            </div>
+          )}
           {/* Multi-select Catalogue Picker */}
           <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1138,13 +1230,75 @@ export default function RequirementsPage() {
       {/* HOD Review Modal */}
       <Modal open={!!reviewModal} onClose={() => setReviewModal(null)} title={`Review Requirement ${reviewModal?.id}`} subtitle={`Revision ${reviewModal?.revision || 1}`}>
         <form onSubmit={handleReviewSubmit} className="space-y-4 text-xs">
+          {reviewError && (
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800">
+              {reviewError}
+            </div>
+          )}
           {reviewModal?.lines?.length > 0 && (
             <section className="rounded-xl border bg-slate-50 p-3">
-              <h4 className="mb-2 font-semibold">Requested lines ({reviewModal.lines.length})</h4>
-              <div className="space-y-1">
-                {reviewModal.lines.map((line) => (
-                  <p key={line.id}>{line.item_name} — {line.quantity} {line.unit_of_measurement} ({line.item_type}){line.description ? ` · ${line.description}` : ''}</p>
-                ))}
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h4 className="font-semibold">Requested lines ({reviewModal.lines.length})</h4>
+                <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useLineDecisions}
+                    onChange={(e) => setUseLineDecisions(e.target.checked)}
+                  />
+                  Review per line
+                </label>
+              </div>
+              <div className="space-y-2">
+                {reviewModal.lines.map((line) => {
+                  const ld = lineDecisions[line.id] || { decision: 'Approve', approved_qty: String(line.quantity), reason: '' }
+                  const updateLd = (patch) => setLineDecisions((prev) => ({
+                    ...prev,
+                    [line.id]: { ...ld, ...patch },
+                  }))
+                  return (
+                    <div key={line.id} className="rounded-lg border border-slate-200 bg-white p-2">
+                      <p className="font-medium text-slate-900">
+                        {line.item_name} — {line.quantity} {line.unit_of_measurement} ({line.item_type})
+                        {line.description ? ` · ${line.description}` : ''}
+                      </p>
+                      {useLineDecisions && (
+                        <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <select
+                            aria-label={`Decision for ${line.item_name}`}
+                            value={ld.decision}
+                            onChange={(e) => updateLd({ decision: e.target.value })}
+                            className="rounded-lg border border-slate-300 px-2 py-1"
+                          >
+                            <option value="Approve">Approve</option>
+                            <option value="Return">Return</option>
+                            <option value="Reject">Reject</option>
+                          </select>
+                          {ld.decision === 'Approve' && (
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              max={line.quantity}
+                              aria-label={`Approved quantity for ${line.item_name}`}
+                              value={ld.approved_qty}
+                              onChange={(e) => updateLd({ approved_qty: e.target.value })}
+                              placeholder={`Max ${line.quantity}`}
+                              className="rounded-lg border border-slate-300 px-2 py-1"
+                            />
+                          )}
+                          <input
+                            type="text"
+                            aria-label={`Reason for ${line.item_name}`}
+                            value={ld.reason}
+                            onChange={(e) => updateLd({ reason: e.target.value })}
+                            placeholder={ld.decision === 'Approve' && Number(ld.approved_qty) < Number(line.quantity) ? 'Reduction reason *' : (ld.decision !== 'Approve' ? 'Reason *' : 'Note (optional)')}
+                            className="rounded-lg border border-slate-300 px-2 py-1"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
               </div>
             </section>
           )}
@@ -1164,27 +1318,29 @@ export default function RequirementsPage() {
               </div>
             )}
           </section>
-          <div>
-            <label htmlFor="review-decision" className="block font-semibold text-slate-700 mb-1">Decision</label>
-            <select
-              id="review-decision"
-              value={reviewForm.decision}
-              onChange={(e) => setReviewForm({ ...reviewForm, decision: e.target.value })}
-              className="w-full rounded-xl border border-slate-300 px-3 py-2"
-            >
-              <option value="Approve">Approve (Route by line type)</option>
-              <option value="Return">Return for Modification</option>
-              <option value="Reject">Reject</option>
-              <option value="Cancel">Cancel</option>
-            </select>
-          </div>
+          {!useLineDecisions && (
+            <div>
+              <label htmlFor="review-decision" className="block font-semibold text-slate-700 mb-1">Decision</label>
+              <select
+                id="review-decision"
+                value={reviewForm.decision}
+                onChange={(e) => setReviewForm({ ...reviewForm, decision: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2"
+              >
+                <option value="Approve">Approve (Route by line type)</option>
+                <option value="Return">Return for Modification</option>
+                <option value="Reject">Reject</option>
+                <option value="Cancel">Cancel</option>
+              </select>
+            </div>
+          )}
           <div>
             <label htmlFor="review-reason" className="block font-semibold text-slate-700 mb-1">
-              Reason / Comments {reviewForm.decision !== 'Approve' ? '*' : '(Optional)'}
+              {useLineDecisions ? 'Overall Comments (Optional)' : `Reason / Comments ${reviewForm.decision !== 'Approve' ? '*' : '(Optional)'}`}
             </label>
             <textarea
               id="review-reason"
-              required={reviewForm.decision !== 'Approve'}
+              required={!useLineDecisions && reviewForm.decision !== 'Approve'}
               rows={3}
               value={reviewForm.reason}
               onChange={(e) => setReviewForm({ ...reviewForm, reason: e.target.value })}
@@ -1465,10 +1621,21 @@ export default function RequirementsPage() {
               <input id="stk-remarks" value={stockForm.remarks} onChange={(e) => setStockForm({ ...stockForm, remarks: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" />
             </div>
 
+            {Number(stockPreview.total_available || 0) <= 0 && stockForm.action !== 'propose_substitute' && (
+              <div role="status" className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800">
+                No available stock in the selected store ({stockPreview.total_available || 0} {stockPreview.unit_of_measurement}).
+                Choose another store, propose an approved substitute, or leave the line in <strong>Pending Stock</strong>.
+              </div>
+            )}
+
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setStockModal(null)} className="rounded-xl border border-slate-200 px-4 py-2 font-semibold">Cancel</button>
-              <button type="submit" disabled={stockLoading || !stockPreview} className="rounded-xl bg-amber-600 text-white px-5 py-2 font-semibold hover:bg-amber-700 disabled:opacity-50">
-                Execute
+              <button
+                type="submit"
+                disabled={stockLoading || !stockPreview || (Number(stockPreview.total_available || 0) <= 0 && stockForm.action !== 'propose_substitute')}
+                className="rounded-xl bg-amber-600 text-white px-5 py-2 font-semibold hover:bg-amber-700 disabled:opacity-50"
+              >
+                {stockForm.action === 'propose_substitute' ? 'Propose Substitute' : (stockForm.action === 'reserve' ? 'Reserve Stock' : 'Issue Available Stock')}
               </button>
             </div>
           </form>

@@ -72,10 +72,18 @@ class RequirementCreate(BaseModel):
     lines: Optional[List[RequirementLineCreate]] = None
 
 
+class LineDecision(BaseModel):
+    line_id: str
+    decision: str  # Approve, Reject, Return
+    approved_qty: Optional[Any] = None
+    reason: str = ""
+
+
 class RequirementReview(BaseModel):
-    decision: str  # Approve, Reject, Return, Cancel
+    decision: str = "Approve"  # Approve, Reject, Return, Cancel
     reason: str = ""
     expected_revision: Optional[int] = None
+    line_decisions: Optional[List[LineDecision]] = None
 
 
 class RequirementCancel(BaseModel):
@@ -171,14 +179,14 @@ def _replace_requirement_line(requirement: Dict[str, Any], line_id: str, changes
 def _line_header_totals(lines: List[Dict[str, Any]]) -> Dict[str, float]:
     return {
         "quantity": dec_num(sum((dec(l.get("quantity", 0)) for l in lines), Decimal("0")), 3),
-        "approved_qty": dec_num(sum((dec(l.get("approved_qty", l.get("quantity", 0))) for l in lines), Decimal("0")), 3),
+        "approved_qty": dec_num(sum((dec(l.get("approved_qty", 0)) for l in lines), Decimal("0")), 3),
         "issued_qty": dec_num(sum((dec(l.get("issued_qty", 0)) for l in lines), Decimal("0")), 3),
         "reserved_qty": dec_num(sum((dec(l.get("reserved_qty", 0)) for l in lines), Decimal("0")), 3),
         "short_closed_qty": dec_num(sum((dec(l.get("short_closed_qty", 0)) for l in lines), Decimal("0")), 3),
         "acknowledged_qty": dec_num(sum((dec(l.get("acknowledged_qty", 0)) for l in lines), Decimal("0")), 3),
         "pending_ack_qty": dec_num(sum((dec(l.get("pending_ack_qty", 0)) for l in lines), Decimal("0")), 3),
         "disputed_qty": dec_num(sum((dec(l.get("disputed_qty", 0)) for l in lines), Decimal("0")), 3),
-        "outstanding_qty": dec_num(sum((dec(l.get("outstanding_qty", l.get("quantity", 0))) for l in lines), Decimal("0")), 3),
+        "outstanding_qty": dec_num(sum((dec(l.get("outstanding_qty", 0)) for l in lines), Decimal("0")), 3),
     }
 
 
@@ -187,25 +195,29 @@ def _derive_line_status(line: Dict[str, Any]) -> str:
         return "External / Service Pending"
     if not line.get("item_id") and line.get("classification_status") == "Pending Review":
         return "Pending Classification"
-    outstanding = dec(line.get("outstanding_qty", line.get("quantity", 0)))
+    outstanding = dec(line.get("outstanding_qty", 0))
     reserved = dec(line.get("reserved_qty", 0))
     issued = dec(line.get("issued_qty", 0))
     short_closed = dec(line.get("short_closed_qty", 0))
     pending_ack = dec(line.get("pending_ack_qty", 0))
     disputed = dec(line.get("disputed_qty", 0))
-    approved = dec(line.get("approved_qty", line.get("quantity", 0)))
+    approved = dec(line.get("approved_qty", 0))
 
     if disputed > 0:
         return "Receipt Discrepancy - Under Review"
     if outstanding == 0 and reserved == 0 and pending_ack == 0 and disputed == 0:
         if approved > 0 and issued == 0 and short_closed >= approved:
             return "Cancelled"
-        return "Fulfilled"
+        if approved > 0 and issued > 0:
+            return "Fulfilled"
+        return line.get("status") or "Stock Check"
     if outstanding == 0 and pending_ack > 0:
         return "Issued - Awaiting Acknowledgement"
+    if reserved > 0 and issued == 0:
+        return "Stock Reserved" if reserved >= outstanding else "Partially Reserved"
     if outstanding == 0 and reserved > 0:
         return "Stock Reserved"
-    if issued > 0 or reserved > 0 or short_closed > 0:
+    if issued > 0 or short_closed > 0:
         return "Partially Fulfilled"
     return line.get("status") or "Stock Check"
 
@@ -222,18 +234,24 @@ def _header_status_from_lines(lines: List[Dict[str, Any]], current_status: str) 
         return "Cancelled"
     if all(s == "Rejected" for s in statuses):
         return "Rejected"
-    if all(dec(line.get("outstanding_qty", line.get("quantity", 0))) == 0 for line in lines):
+    has_issued_or_sc = any(
+        dec(line.get("issued_qty", 0)) > 0 or dec(line.get("short_closed_qty", 0)) > 0
+        for line in lines
+    )
+    has_reserved = any(dec(line.get("reserved_qty", 0)) > 0 for line in lines)
+    if all(dec(line.get("outstanding_qty", 0)) == 0 for line in lines):
         if any(dec(line.get("pending_ack_qty", 0)) > 0 or line.get("status") == "Issued - Awaiting Acknowledgement" for line in lines):
             return "Issued - Awaiting Acknowledgement"
-        if any(dec(line.get("reserved_qty", 0)) > 0 for line in lines):
+        if has_reserved:
             return "Stock Reserved"
-        return "Fulfilled"
-    if any(
-        dec(line.get("issued_qty", 0)) > 0
-        or dec(line.get("reserved_qty", 0)) > 0
-        or dec(line.get("short_closed_qty", 0)) > 0
-        for line in lines
-    ):
+        if has_issued_or_sc:
+            return "Fulfilled"
+        return current_status
+    if has_reserved and not has_issued_or_sc:
+        if all(dec(line.get("reserved_qty", 0)) >= dec(line.get("outstanding_qty", 0)) for line in lines if dec(line.get("outstanding_qty", 0)) > 0):
+            return "Stock Reserved"
+        return "Partially Reserved"
+    if has_issued_or_sc:
         return "Partially Fulfilled"
     if all(s == "Pending Classification" for s in statuses):
         return "Pending Classification"
@@ -249,6 +267,13 @@ def _header_status_from_lines(lines: List[Dict[str, Any]], current_status: str) 
 def _safe_requirement_response(document: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, Any]:
     result = dict(document)
     result.pop("_id", None)
+    lines = result.get("lines") or []
+    uoms = sorted({str(l.get("unit_of_measurement") or "").strip() for l in lines if l.get("unit_of_measurement")})
+    if not uoms and result.get("unit_of_measurement"):
+        uoms = [str(result["unit_of_measurement"]).strip()]
+    result["line_count"] = len(lines) if lines else 1
+    result["uom_list"] = uoms
+    result["has_mixed_uoms"] = len(uoms) > 1
     if is_pure_requester(user):
         for key in (
             "estimated_unit_cost", "estimated_total_cost", "pr_ids",
@@ -709,7 +734,7 @@ async def _build_canonical_lines(
             "acknowledged_qty": 0.0,
             "pending_ack_qty": 0.0,
             "disputed_qty": 0.0,
-            "outstanding_qty": qty_num,
+            "outstanding_qty": 0.0,
             "classification_status": classification_status,
             "version": 1,
         })
@@ -825,7 +850,7 @@ async def create_requirement(
             target_roles=["Department Head (HOD)", "Principal", "Management/Admin"],
             entity_type="Requirement",
             entity_id=req_id,
-            action_url="/requirements",
+            action_url="/requirements?review=pending",
         )
     response = _safe_requirement_response(doc, current_user)
     await save_idempotency(
@@ -965,7 +990,7 @@ async def submit_requirement(
         target_roles=["Department Head (HOD)", "Principal"],
         entity_type="Requirement",
         entity_id=req_id,
-        action_url="/requirements",
+        action_url="/requirements?review=pending",
     )
     updated = await db["requirements"].find_one({"id": req_id})
     return _safe_requirement_response(updated, current_user)
@@ -1003,7 +1028,85 @@ async def review_requirement(
 
     now = utc_now_iso()
     tl_entries: List[Dict[str, Any]] = []
-    if payload.decision == "Approve":
+    any_approved = False
+    any_rejected_or_returned = False
+    if payload.line_decisions is not None:
+        raw_lines = req.get("lines") or []
+        if not raw_lines:
+            raise HTTPException(status_code=400, detail="Per-line decisions require line items on this requirement")
+        if not payload.line_decisions:
+            raise HTTPException(status_code=400, detail="line_decisions cannot be empty when provided")
+        line_map = {l["id"]: l for l in raw_lines}
+        decision_map: Dict[str, LineDecision] = {}
+        for ld in payload.line_decisions:
+            if ld.line_id not in line_map:
+                raise HTTPException(status_code=400, detail=f"Unknown requirement line '{ld.line_id}'")
+            if ld.line_id in decision_map:
+                raise HTTPException(status_code=400, detail=f"Duplicate decision for line '{ld.line_id}'")
+            if ld.decision not in {"Approve", "Reject", "Return"}:
+                raise HTTPException(status_code=400, detail=f"Line '{ld.line_id}': decision must be Approve, Reject, or Return")
+            decision_map[ld.line_id] = ld
+        missing = [lid for lid in line_map if lid not in decision_map]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Missing review decisions for line(s): {', '.join(missing)}")
+
+        await enforce_segregation_of_duties(current_user, req["requester_id"], "review", "Requirement", req_id)
+        updated_lines = []
+        summary_parts = []
+        for line_row in raw_lines:
+            l_copy = dict(line_row)
+            ld = decision_map[l_copy["id"]]
+            uom_code = l_copy.get("unit_of_measurement", "Nos")
+            req_qty = dec(l_copy.get("quantity", 0))
+            if ld.decision == "Approve":
+                app_qty = req_qty if ld.approved_qty is None else parse_quantity(ld.approved_qty, uom_code, field_label=f"Line {l_copy['id']} approved quantity")
+                if app_qty > req_qty:
+                    raise HTTPException(status_code=400, detail=f"Line {l_copy['id']}: approved quantity ({dec_num(app_qty, 3)}) cannot exceed requested quantity ({dec_num(req_qty, 3)})")
+                ld_reason = validate_meaningful_text(ld.reason, f"Line {l_copy['id']} reduction reason", required=(app_qty < req_qty), max_length=500)
+                app_num = dec_num(app_qty, 3)
+                l_copy["status"] = _line_routing_after_approval(l_copy)
+                l_copy["approved_qty"] = app_num
+                l_copy["outstanding_qty"] = app_num
+                l_copy["review_reason"] = ld_reason
+                any_approved = True
+                if app_qty < req_qty:
+                    summary_parts.append(f"{l_copy['id']}: Approved reduced {app_num}/{dec_num(req_qty, 3)} {uom_code}")
+                else:
+                    summary_parts.append(f"{l_copy['id']}: Approved {app_num} {uom_code}")
+            elif ld.decision == "Reject":
+                ld_reason = validate_meaningful_text(ld.reason, f"Line {l_copy['id']} rejection reason", required=True, max_length=500)
+                l_copy["status"] = "Rejected"
+                l_copy["approved_qty"] = 0.0
+                l_copy["outstanding_qty"] = 0.0
+                l_copy["review_reason"] = ld_reason
+                any_rejected_or_returned = True
+                summary_parts.append(f"{l_copy['id']}: Rejected ({ld_reason})")
+            else:
+                ld_reason = validate_meaningful_text(ld.reason, f"Line {l_copy['id']} return reason", required=True, max_length=500)
+                l_copy["status"] = "Returned for Modification"
+                l_copy["approved_qty"] = 0.0
+                l_copy["outstanding_qty"] = 0.0
+                l_copy["review_reason"] = ld_reason
+                any_rejected_or_returned = True
+                summary_parts.append(f"{l_copy['id']}: Returned ({ld_reason})")
+            updated_lines.append(l_copy)
+
+        totals = _line_header_totals(updated_lines)
+        if all(l["status"] == "Rejected" for l in updated_lines):
+            new_status = "Rejected"
+        elif any(l["status"] == "Returned for Modification" for l in updated_lines):
+            new_status = "Returned for Modification"
+        else:
+            active_lines = [l for l in updated_lines if l["status"] not in {"Rejected", "Cancelled"}]
+            new_status = _header_status_from_lines(active_lines, "Approved") if active_lines else "Rejected"
+        tl_entries.append({
+            "status": new_status,
+            "actor": current_user["full_name"],
+            "timestamp": now,
+            "note": f"Per-line HOD review: {'; '.join(summary_parts)}" + (f" | Note: {reason}" if reason else ""),
+        })
+    elif payload.decision == "Approve":
+        any_approved = True
         raw_lines = req.get("lines") or []
         updated_lines = []
         for line_row in raw_lines:
@@ -1038,10 +1141,11 @@ async def review_requirement(
             ),
         })
     else:
+        any_rejected_or_returned = True
         status_map = {"Reject": "Rejected", "Return": "Returned for Modification", "Cancel": "Cancelled"}
         new_status = status_map[payload.decision]
-        updated_lines = [{**line_row, "status": new_status} for line_row in (req.get("lines") or [])]
-        totals = {}
+        updated_lines = [{**line_row, "status": new_status, "approved_qty": 0.0, "outstanding_qty": 0.0} for line_row in (req.get("lines") or [])]
+        totals = {"approved_qty": 0.0, "outstanding_qty": 0.0}
         tl_entries.append({"status": new_status, "actor": current_user["full_name"], "timestamp": now, "note": reason})
 
     await db["requirements"].update_one(
@@ -1050,8 +1154,8 @@ async def review_requirement(
             "$set": {
                 **totals,
                 "status": new_status,
-                "approved_by": current_user["full_name"] if payload.decision == "Approve" else req.get("approved_by"),
-                "approved_at": now if payload.decision == "Approve" else req.get("approved_at"),
+                "approved_by": current_user["full_name"] if any_approved else req.get("approved_by"),
+                "approved_at": now if any_approved else req.get("approved_at"),
                 "review_reason": reason,
                 "revision": int(req.get("revision", 1)) + 1,
                 "updated_at": now,
@@ -1064,7 +1168,7 @@ async def review_requirement(
         current_user, f"REQUIREMENT_{payload.decision.upper()}", "Requirements", "Requirement", req_id,
         previous_value=req["status"], new_value=new_status, reason=reason,
     )
-    if payload.decision == "Approve":
+    if any_approved:
         has_stock_lines = any(l.get("status") == "Stock Check" for l in (updated_lines or [{"status": new_status}]))
         if has_stock_lines:
             await create_notification(
@@ -1077,7 +1181,7 @@ async def review_requirement(
                 entity_id=req_id,
                 action_url="/requirements",
             )
-    else:
+    if any_rejected_or_returned or not any_approved:
         await create_notification(
             title=f"Requirement {new_status}: {req_id}",
             message=f"Your requirement {req_id} was marked '{new_status}'. Reason: {reason}",
@@ -1360,7 +1464,7 @@ async def execute_stock_check(
 
     line = _get_requirement_line(req, payload.line_id)
     if req["status"] not in (
-        "Stock Check", "Approved", "Partially Fulfilled", "Stock Reserved",
+        "Stock Check", "Approved", "Partially Fulfilled", "Partially Reserved", "Stock Reserved",
         "Pending Stock", "Pending Classification", "External / Service Pending",
         "Issued - Awaiting Acknowledgement",
     ):
@@ -1516,7 +1620,7 @@ async def execute_stock_check(
         if req.get("lines"):
             line_updates = _replace_requirement_line(req, line["id"], {
                 "reserved_qty": dec_num(reserved_total, 3),
-                "status": "Stock Reserved" if reserved_total >= needed else "Partially Fulfilled",
+                "status": "Stock Reserved" if reserved_total >= needed else "Partially Reserved",
                 "reserved_store_id": payload.store_id,
             })
             new_status = _header_status_from_lines(line_updates, req["status"])
@@ -1528,7 +1632,7 @@ async def execute_stock_check(
                 },
             )
         else:
-            new_status = "Stock Reserved" if reserved_total >= needed else "Partially Fulfilled"
+            new_status = "Stock Reserved" if reserved_total >= needed else "Partially Reserved"
             await db["requirements"].update_one(
                 {"id": req_id},
                 {
@@ -1948,6 +2052,33 @@ async def acknowledge_internal_receipt(
 
     await db["stock_issues"].update_one({"id": issue_id}, {"$set": issue_updates, "$inc": {"version": 1}})
     await _sync_requirement_receipt_state(db, req["id"], now)
+    tl_note = (
+        f"Receipt confirmed ({receipt_id}) for {issue_id}"
+        f"{' [' + str(issue.get('requirement_line_id')) + ']' if issue.get('requirement_line_id') else ''}: "
+        f"accepted {dec_num(accepted, 3)} {uom_code} (received {dec_num(received, 3)} {uom_code})."
+        if receipt_status == "Acknowledged"
+        else f"Receipt discrepancy reported ({receipt_id}"
+             f"{' / ' + discrepancy_id if discrepancy_id else ''}) for {issue_id}"
+             f"{' [' + str(issue.get('requirement_line_id')) + ']' if issue.get('requirement_line_id') else ''}: "
+             f"{disc_type}, accepted {dec_num(accepted, 3)}/{dec_num(pending_before, 3)} {uom_code}, "
+             f"disputed {dec_num(new_disputed, 3)} {uom_code}. Reason: {remarks}"
+    )
+    await db["requirements"].update_one(
+        {"id": req["id"]},
+        {"$push": {"timeline": {
+            "status": receipt_status,
+            "actor": current_user["full_name"],
+            "timestamp": now,
+            "issue_id": issue_id,
+            "line_id": issue.get("requirement_line_id"),
+            "receipt_id": receipt_id,
+            "discrepancy_id": discrepancy_id,
+            "qty": dec_num(accepted, 3),
+            "uom": uom_code,
+            "reason": remarks,
+            "note": tl_note,
+        }}},
+    )
 
     await log_audit(
         current_user, "INTERNAL_RECEIPT_REPORTED", "Requirements", "StockIssue", issue_id,
@@ -1962,7 +2093,7 @@ async def acknowledge_internal_receipt(
             target_roles=["Store Manager", "Management/Admin"],
             entity_type="StockIssue",
             entity_id=issue_id,
-            action_url="/requirements?receipt=disputed",
+            action_url=f"/requirements?receipt=disputed&issue_id={issue_id}",
         )
     elif issue.get("alternate_recipient_id") and req.get("requester_id") != current_user.get("id"):
         await create_notification(
@@ -1973,7 +2104,7 @@ async def acknowledge_internal_receipt(
             target_user_ids=[req["requester_id"]],
             entity_type="StockIssue",
             entity_id=issue_id,
-            action_url="/requirements",
+            action_url=f"/requirements?issue_id={issue_id}",
         )
 
     resp = {
@@ -2130,6 +2261,11 @@ async def review_receipt_discrepancy(
             "status": new_receipt_status,
             "actor": current_user["full_name"],
             "timestamp": now,
+            "issue_id": issue_id,
+            "line_id": issue.get("requirement_line_id"),
+            "discrepancy_id": issue.get("open_discrepancy_id"),
+            "uom": uom_code,
+            "reason": remarks,
             "note": f"Discrepancy action '{payload.action}' on {issue_id}: {remarks}" + (f" (Ledger ref: {reversal_txn_id})" if reversal_txn_id else ""),
         }}},
     )
